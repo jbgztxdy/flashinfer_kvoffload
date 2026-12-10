@@ -96,12 +96,13 @@ struct SharedMemoryPlan {
         array_aligned<bf16, cosize_v<SmemLayoutO>> o;
     } q_o;
     array_aligned<bf16, cosize_v<SmemLayoutK>> k[2];
-    array_aligned<bf16, cosize_v<SmemLayoutS>> s[D_QK == 576 ? 1 : 2];  // For V3.2 (whose D_QK is 576), we overlap sS[0] with k's RoPE part to save shared memory; For DeepSeek-V4 (whose D_QK is 512), we allocate two buffers
+    array_aligned<bf16, D_QK == 576 ? 1 : cosize_v<SmemLayoutS>> s[D_QK == 576 ? 1 : 2];  // For D_QK==576, both sS0 and sS1 overlap k[0]/k[1] RoPE tails (tile 8 guarded by bar_k1_free[0]), freeing 8192 B
 
     bool is_kv_valid[2][B_TOPK];
     float2 sM[32];
     float2 sL[64];   // For reduction across WG0/1 in epilogue
     transac_bar_t bar_k0_free[2], bar_k0_ready[2], bar_k1_free[2], bar_k1_ready[2], bar_is_kv_valid_ready;
+    uint32_t wg_phase[3];
 };
 
 using TiledMMA_QK = decltype(make_tiled_mma(
@@ -154,6 +155,12 @@ template<typename HostParams>
 static __device__ __forceinline__ void
 devfunc(const HostParams& params, int row, uint8_t* smem, const int* row_indices,
         int topk_length, const uint32_t* flags, uint32_t fetch_rows, uint32_t epoch);
+
+template<bool HOST_TILE_GUARD, typename HostParams>
+static __device__ __forceinline__ void
+devfunc_persistent(const HostParams& params, uint8_t* smem, uint32_t* queue,
+                   const uint32_t* flags, uint32_t fetch_rows, uint32_t epoch,
+                   uint32_t* scratch, uint32_t unique = 0);
 
 };
 
