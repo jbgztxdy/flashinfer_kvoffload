@@ -1053,6 +1053,10 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                                     } while (ready != epoch + 1);
                                     last_ready_chunk = chunk;
                                 }
+                                if (params.cap_opt_direct_cache) {
+                                    const int32_t vic = params.victim_of[slot - params.cache_slots];
+                                    if (vic >= 0) token_indices[buf_idx][local_row] = -vic - 1;
+                                }
                             }
                         }
                     }
@@ -1130,7 +1134,9 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
         };
 
         bool enter_mode4 = start_mode4;
-        int64_t cache_policy = createpolicy_evict_last();
+        int64_t cache_policy = params.cap_opt_kv_policy == 1 ? 0ll
+                             : (params.cap_opt_kv_policy == 2 ? createpolicy_evict_first()
+                                                              : createpolicy_evict_last());
 
         if constexpr (WARP_HOST) {
             if (!start_mode4) {
@@ -1216,6 +1222,10 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                                                     if (ready != epoch + 1) __nanosleep(64);
                                                 } while (ready != epoch + 1);
                                                 last_ready_chunk = chunk;
+                                            }
+                                            if (params.cap_opt_direct_cache) {
+                                                const int32_t vic = params.victim_of[slot - params.cache_slots];
+                                                if (vic >= 0) token_indices[buf_idx][local_row] = -vic - 1;
                                             }
                                         }
                                     }
