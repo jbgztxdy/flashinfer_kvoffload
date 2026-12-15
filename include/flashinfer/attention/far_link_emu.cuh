@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include "flashinfer/attention/jitter_latency.h"
 
 namespace flashinfer {
 namespace far_emu {
@@ -35,6 +36,8 @@ struct Config {
   // after issuing it. With a real link faster than the model, "issue + latency" is already past
   // by the time a consumer looks, so only arrival-relative latency is visible.
   int arrival;
+  uint32_t jitter_seed;
+  uint32_t jitter_steps;  // zero selects the original fixed delay
 };
 
 __device__ Config config;
@@ -47,9 +50,10 @@ __device__ __forceinline__ unsigned long long now_ns() {
 }
 
 // Time at which `bytes` of far data issued at `t` may be used.
-__device__ __forceinline__ unsigned long long reserve(unsigned long long bytes, unsigned long long t) {
+__device__ __forceinline__ unsigned long long reserve(unsigned long long bytes, unsigned long long t,
+                                                       unsigned long long delay) {
   if (!config.enabled || bytes == 0) return 0;
-  if (config.ps_per_byte == 0) return t + config.latency_ns;
+  if (config.ps_per_byte == 0) return t + delay;
   const unsigned long long cost = (bytes * config.ps_per_byte + 999) / 1000;
   // Updating max(clock,t)+cost must be ONE atomic transaction. atomicAdd followed by
   // atomicMax loses other callers' reservations when several CTAs resume an idle link.
@@ -57,7 +61,7 @@ __device__ __forceinline__ unsigned long long reserve(unsigned long long bytes, 
   while (true) {
     const unsigned long long end = (old > t ? old : t) + cost;
     const unsigned long long observed = atomicCAS(&link_clock, old, end);
-    if (observed == old) return end + config.latency_ns;
+    if (observed == old) return end + delay;
     old = observed;
   }
 }
@@ -70,10 +74,14 @@ __device__ __forceinline__ void wait_until(unsigned long long t) {
 // Token for one packet issued now. Pipelined mode: the deadline itself (issue + serialization +
 // latency). Arrival mode: a marker only, because the deadline is "the real transfer arrived,
 // then latency", which is only known once the consumer has blocked on that transfer.
-__device__ __forceinline__ unsigned long long token(unsigned long long bytes) {
+__device__ __forceinline__ unsigned long long token(unsigned long long bytes, uint32_t step = 0,
+                                                      uint32_t packet = 0) {
   if (!config.enabled || bytes == 0) return 0;
   if (config.arrival) return 1;
-  return reserve(bytes, now_ns());
+  const auto delay = config.jitter_steps
+                         ? sample_latency(config.jitter_seed, step % config.jitter_steps, packet)
+                         : config.latency_ns;
+  return reserve(bytes, now_ns(), delay);
 }
 
 // Consume a token. In arrival mode the caller has already blocked on the real cp.async group, so
@@ -101,12 +109,13 @@ __device__ __forceinline__ uint32_t cta_slot() {
 // Called by every thread of a loading warp after it issued its rows of a stage's tile:
 // `far_rows` is the number of far rows this thread speaks for.
 template <uint32_t STAGES>
-__device__ __forceinline__ void tile(uint32_t stage, uint32_t far_rows, uint32_t row_bytes) {
+__device__ __forceinline__ void tile(uint32_t stage, uint32_t far_rows, uint32_t row_bytes,
+                                     uint32_t step = 0, uint32_t packet = 0) {
   static_assert(STAGES <= kMaxStages);
   if (!config.enabled) return;
   const uint32_t rows = __reduce_add_sync(0xffffffffu, far_rows);
   if (threadIdx.x % 32 == 0 && rows) {
-    const auto deadline = token(static_cast<unsigned long long>(rows) * row_bytes);
+    const auto deadline = token(static_cast<unsigned long long>(rows) * row_bytes, step, packet);
     atomicMax(&pending_ready[cta_slot()][stage], deadline);
   }
 }
@@ -169,16 +178,25 @@ static void configure(cudaStream_t stream) {
   const char* env = std::getenv("FLASHINFER_FAR_EMU");
   const char* env_arrival = std::getenv("FLASHINFER_FAR_EMU_ARRIVAL");
   const bool arrival = env_arrival && *env_arrival && *env_arrival != '0';
-  const std::string key = std::string(env ? env : "") + (arrival ? "|arrival" : "");
+  const char* jitter = std::getenv("FLASHINFER_FAR_EMU_JITTER");
+  const std::string key = std::string(env ? env : "") + (arrival ? "|arrival" : "") +
+                          "|" + (jitter ? jitter : "");
   if (last == key) return;
   last = key;
-  Config c{0, 0, 0, 0, 0, 0};
+  Config c{};
   if (const char* s = env) {
     double gbps = 0;
     unsigned long long lat = 0, lo = 0, hi = 0;
     if (std::sscanf(s, "%lf:%llu:%llu:%llu", &gbps, &lat, &lo, &hi) == 4) {
       c = Config{gbps > 0 ? static_cast<unsigned long long>(1000.0 / gbps + 0.5) : 0, lat, lo, hi, 1,
-                 arrival ? 1 : 0};
+                 arrival ? 1 : 0, 0, 0};
+    }
+  }
+  if (jitter && !arrival) {
+    unsigned seed = 0, steps = 0;
+    if (std::sscanf(jitter, "%u:%u", &seed, &steps) == 2) {
+      c.jitter_seed = seed;
+      c.jitter_steps = steps;
     }
   }
   cudaStreamSynchronize(stream);
@@ -197,6 +215,8 @@ static void configure(cudaStream_t stream) {
   ::flashinfer::far_emu::init<STAGES>()
 #define FAR_EMU_TILE(STAGES, stage, far_rows, row_bytes) \
   ::flashinfer::far_emu::tile<STAGES>(stage, far_rows, row_bytes)
+#define FAR_EMU_PACKET(STAGES, stage, rows, bytes, step, packet) \
+  ::flashinfer::far_emu::tile<STAGES>(stage, rows, bytes, step, packet)
 #define FAR_EMU_WAIT(STAGES, stage) ::flashinfer::far_emu::wait_stage<STAGES>(stage, far_emu_state)
 #define FAR_EMU_PREFETCH(STAGES, stage) ::flashinfer::far_emu::prefetch<STAGES>(stage, far_emu_state)
 #define FAR_EMU_WAIT_ALL(STAGES) ::flashinfer::far_emu::wait_all<STAGES>()
@@ -208,6 +228,7 @@ static void configure(cudaStream_t stream) {
 #else
 #define FAR_EMU_INIT(STAGES)
 #define FAR_EMU_TILE(STAGES, stage, far_rows, row_bytes)
+#define FAR_EMU_PACKET(STAGES, stage, rows, bytes, step, packet)
 #define FAR_EMU_WAIT(STAGES, stage)
 #define FAR_EMU_PREFETCH(STAGES, stage)
 #define FAR_EMU_WAIT_ALL(STAGES)

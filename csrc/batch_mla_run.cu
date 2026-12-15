@@ -264,7 +264,11 @@ void BatchMLAPagedAttentionRunHostBatch(
   // In place, claiming entries carry mla::kHostBatchOwnerBit in their page id.
   TVM_FFI_ICHECK(stage || pool_capacity == 0 || ckv_cache.size(0) <= mla::kHostBatchOwnerBit);
   // Without staging only the cache slots are used.
-  const int64_t capacity = stage ? staging.size(0) - cache_slots : 0;
+  const bool cache_only = stage && cache_slots > 0 && staging.size(0) == cache_slots;
+  // Fetch IDs index integer descriptors independently of the KV payload.
+  const int64_t capacity = cache_only ? kv_indices.size(0) : (stage ? staging.size(0) - cache_slots : 0);
+  TVM_FFI_ICHECK(!cache_only || (num_pools == max_pools && ckv_cache.size(0) <= mla::kHostBatchOwnerBit &&
+                                  cache_slots + capacity < (1ll << 31)));
   TVM_FFI_ICHECK(!stage || capacity > 0);
   // Items: at most one per row tile plus the split tail, bounded by the partial capacity.
   // Per row: Host count (front cursor), claims, HBM back cursor, first Host item; the row of each
@@ -320,6 +324,7 @@ void BatchMLAPagedAttentionRunHostBatch(
   params.num_rows = rows;
   params.num_head_tiles = head_tiles;
   params.staging_capacity = capacity;
+  params.cache_only = cache_only;
   params.fetch_ctas = fetch_ctas;
   TVM_FFI_ICHECK_GE(host_item_entries, 1);
   params.host_item_entries = host_item_entries;
