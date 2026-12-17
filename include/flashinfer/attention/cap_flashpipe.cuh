@@ -644,6 +644,10 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
             if constexpr (HostParams::k_persist_prep_static) {
                 *reinterpret_cast<uint32_t*>(smem + SCRATCH_TAIL + 312) = 1u;
                 *reinterpret_cast<uint32_t*>(smem + SCRATCH_TAIL + 316) = 0u;
+                if constexpr (HostParams::k_pre_prep_mode == 2) {
+                    auto* s_rr = reinterpret_cast<uint32_t*>(smem + SCRATCH_TAIL + 320);
+                    s_rr[2] = 0u; s_rr[3] = 0u; s_rr[4] = 0u;
+                }
             } else if constexpr (HostParams::k_cache_only_static) {
                 {
                     const uint32_t _cnt = min(unique, params.staging_capacity);
@@ -652,7 +656,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                         epoch > 0u && unique > 0u && params.state[0] == 0u && _npp <= 512u &&
                         (static_cast<uint64_t>(params.num_pools) * 4096u <= static_cast<uint64_t>(params.partial_capacity) * 16384u) &&
                         (reinterpret_cast<const uint32_t*>(params.partial_lse)[256u + 14u] >= _npp + 256u);
-                    const bool _is_w0 = (params.cap_opt_wave0_w > 0u && epoch > 0u && blockIdx.y < params.cap_opt_wave0_w);
+                    const bool _is_w0 = !HostParams::k_persist_prep_static && (params.cap_opt_wave0_w > 0u && epoch > 0u && blockIdx.y < params.cap_opt_wave0_w);
                     *reinterpret_cast<uint32_t*>(smem + SCRATCH_TAIL + 316) = (_use_am || _is_w0) ? 0u : fetch_rows;
                 }
                 auto* s_rr = reinterpret_cast<uint32_t*>(smem + SCRATCH_TAIL + 320);
@@ -669,7 +673,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
         struct Warpgroup0 {};
         struct Warpgroup1 {};
 
-        constexpr bool kRowPipe = WARP_HOST && HostParams::k_cache_only_static && !HostParams::k_persist_prep_static;
+        constexpr bool kRowPipe = WARP_HOST && HostParams::k_cache_only_static && (!HostParams::k_persist_prep_static || HostParams::k_pre_prep_mode == 2);
         uint32_t wg_iter = 0u;
         volatile uint32_t* s_rr = reinterpret_cast<volatile uint32_t*>(smem + SCRATCH_TAIL + 320);
 
@@ -1110,6 +1114,8 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
 
             int token_indices[2][NUM_ROWS_PER_GROUP_4];
             bool is_token_valid[2][NUM_ROWS_PER_GROUP_4];
+            const auto* const g_ckv_4 = params.ckv + idx_in_group_4 * 8;
+            const auto* const g_stg_4 = params.staging + idx_in_group_4 * 8;
 
             auto commit_to_mbar = [&](transac_bar_t &bar) {
                 cutlass::arch::cpasync_barrier_arrive_noinc((uint64_t*)(&bar));
@@ -1133,7 +1139,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                             }
                         }
                     } else if constexpr (HostParams::k_cache_only_static) {
-                        const bool _is_w0 = (params.cap_opt_wave0_w > 0u && epoch > 0u && blockIdx.y < params.cap_opt_wave0_w);
+                        const bool _is_w0 = !HostParams::k_persist_prep_static && (params.cap_opt_wave0_w > 0u && epoch > 0u && blockIdx.y < params.cap_opt_wave0_w);
                         if ((_is_w0 || (params.cap_opt_async_meta && params.state[0] == 0u)) && tile >= 0 && tile < host_tiles) {
                             if (local_fetch_rows == 0u) {
                                 const uint32_t* p_ctrl = reinterpret_cast<const uint32_t*>(params.partial_lse) + 256u;
@@ -1153,7 +1159,13 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                         const int offs = tile * B_TOPK + in_tile;
                         const bool valid = !need_mask || (tile >= 0 && offs < topk_length);
                         if constexpr (HostParams::k_persist_prep_static) {
-                            token_indices[buf_idx][local_row] = valid ? row_indices[offs] : 0;
+                            if constexpr (HostParams::k_pre_prep_mode == 2) {
+                                token_indices[buf_idx][local_row] = valid
+                                    ? (tile >= host_tiles ? __ldg(row_indices + offs) : row_indices[offs])
+                                    : 0;
+                            } else {
+                                token_indices[buf_idx][local_row] = valid ? row_indices[offs] : 0;
+                            }
                         } else if constexpr (HostParams::k_cache_only_static) {
                             const bool _non_ldg = ((params.cap_opt_wave0_w > 0u && epoch > 0u && blockIdx.y < params.cap_opt_wave0_w) ||
                                                    (params.cap_opt_async_meta && params.state[0] == 0u)) && tile < host_tiles;
@@ -1171,12 +1183,16 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
             auto copy_tiles = [&](int tile, int buf_idx, int tile_start, int tile_end) {
                 if constexpr (HOST_TILE_GUARD) {
                     if (tile < host_tiles && tile_start == (buf_idx == 0 ? 0 : 4)) {
+                        const uint32_t ef = HostParams::k_persist_prep_static
+                            ? *reinterpret_cast<const uint32_t*>(smem + SCRATCH_TAIL + 316)
+                            : (HostParams::k_cache_only_static ? local_fetch_rows : fetch_rows);
+                        const uint32_t fshift = (ef == 64u) ? 6u : 4u;
                         CUTE_UNROLL
                         for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP_4; ++local_row) {
                             const int page = token_indices[buf_idx][local_row];
                             const uint32_t slot = static_cast<uint32_t>(-page - 1);
                             if (is_token_valid[buf_idx][local_row] && page < 0 && slot >= params.cache_slots) {
-                                const int chunk = static_cast<int>((slot - params.cache_slots) / (HostParams::k_persist_prep_static ? *reinterpret_cast<const uint32_t*>(smem + SCRATCH_TAIL + 316) : (HostParams::k_cache_only_static ? local_fetch_rows : fetch_rows)));
+                                const int chunk = static_cast<int>((slot - params.cache_slots) >> fshift);
                                 if (chunk != last_ready_chunk) {
                                     const uint32_t* flag = flags + chunk;
                                     uint32_t ready;
@@ -1190,7 +1206,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                                 if (params.cap_opt_direct_cache) {
                                     const int32_t vic = params.victim_of[slot - params.cache_slots];
                                     if (vic >= 0) token_indices[buf_idx][local_row] = -vic - 1;
-                                    else if (params.cache_only) token_indices[buf_idx][local_row] = params.unique_pages[slot - params.cache_slots];
+                                    else if (params.cache_only && vic == -1) token_indices[buf_idx][local_row] = params.unique_pages[slot - params.cache_slots];
                                 }
                             }
                         }
@@ -1200,8 +1216,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                 for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP_4; ++local_row) {
                     const int page = token_indices[buf_idx][local_row];
                     const uint32_t slot = page < 0 ? static_cast<uint32_t>(-page - 1) : static_cast<uint32_t>(page);
-                    const auto* kv = (page < 0 ? params.staging : params.ckv) +
-                                     static_cast<int64_t>(slot) * D_K + idx_in_group_4 * 8;
+                    const auto* kv = (page < 0 ? g_stg_4 : g_ckv_4) + static_cast<int64_t>(slot) * D_K;
                     if constexpr (!HOST_TILE_GUARD) {
                         if (is_token_valid[buf_idx][local_row] && page < 0 && slot >= params.cache_slots &&
                             tile_start == (buf_idx == 0 ? 0 : 4)) {
@@ -1301,12 +1316,23 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                     const int idx_in_group = producer_idx % GROUP_SIZE;
                     const int group_idx = producer_idx / GROUP_SIZE;
                     int cur_bar_wait_phase = 1;
+                    const auto* const g_ckv_3 = params.ckv + idx_in_group * 8;
+                    const auto* const g_stg_3 = params.staging + idx_in_group * 8;
+                    bf16* my_sKV_3[NUM_ROWS_PER_GROUP];
+                    {
+                        auto swizzled = make_tensor(make_smem_ptr(plan.k[0].data()), SmemLayoutKTiles<1>{});
+                        CUTE_UNROLL
+                        for (int lr = 0; lr < NUM_ROWS_PER_GROUP; ++lr) {
+                            const int it = lr * NUM_GROUPS + group_idx;
+                            my_sKV_3[lr] = (it < B_TOPK) ? &swizzled(it, idx_in_group * 8) : nullptr;
+                        }
+                    }
 
                     auto commit_to_mbar = [&](transac_bar_t &bar) {
                         cutlass::arch::cpasync_barrier_arrive_noinc((uint64_t*)(&bar));
                     };
 
-                    constexpr bool kRowPipe3 = HostParams::k_cache_only_static && !HostParams::k_persist_prep_static;
+                    constexpr bool kRowPipe3 = HostParams::k_cache_only_static && (!HostParams::k_persist_prep_static || HostParams::k_pre_prep_mode == 2);
                     uint32_t p3_iter = 0u;
                     volatile uint32_t* s_rr_3 = reinterpret_cast<volatile uint32_t*>(smem + SCRATCH_TAIL + 320);
 
@@ -1431,7 +1457,13 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                                     const bool valid = in_tile < B_TOPK &&
                                         (!need_mask || (tile >= 0 && offs < topk_length));
                                     if constexpr (HostParams::k_persist_prep_static) {
-                                        token_indices[buf_idx][local_row] = valid ? row_indices[offs] : 0;
+                                        if constexpr (HostParams::k_pre_prep_mode == 2) {
+                                            token_indices[buf_idx][local_row] = valid
+                                                ? (tile >= host_tiles ? __ldg(row_indices + offs) : row_indices[offs])
+                                                : 0;
+                                        } else {
+                                            token_indices[buf_idx][local_row] = valid ? row_indices[offs] : 0;
+                                        }
                                     } else if constexpr (HostParams::k_cache_only_static) {
                                         token_indices[buf_idx][local_row] = valid
                                             ? ((params.cap_opt_async_meta && params.state[0] == 0u && tile < host_tiles) ? row_indices[offs] : __ldg(row_indices + offs))
@@ -1447,12 +1479,16 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                         auto copy_tiles = [&](int tile, int buf_idx, int tile_start, int tile_end) {
                             if constexpr (HOST_TILE_GUARD) {
                                 if (tile < host_tiles && tile_start == (buf_idx == 0 ? 0 : 4)) {
+                                    const uint32_t ef = HostParams::k_persist_prep_static
+                                        ? *reinterpret_cast<const uint32_t*>(smem + SCRATCH_TAIL + 316)
+                                        : fetch_rows;
+                                    const uint32_t fshift = (ef == 64u) ? 6u : 4u;
                                     CUTE_UNROLL
                                     for (int local_row = 0; local_row < NUM_ROWS_PER_GROUP; ++local_row) {
                                         const int page = token_indices[buf_idx][local_row];
                                         const uint32_t slot = static_cast<uint32_t>(-page - 1);
                                         if (is_token_valid[buf_idx][local_row] && page < 0 && slot >= params.cache_slots) {
-                                            const int chunk = static_cast<int>((slot - params.cache_slots) / (HostParams::k_persist_prep_static ? *reinterpret_cast<const uint32_t*>(smem + SCRATCH_TAIL + 316) : fetch_rows));
+                                            const int chunk = static_cast<int>((slot - params.cache_slots) >> fshift);
                                             if (chunk != last_ready_chunk) {
                                                 const uint32_t* flag = flags + chunk;
                                                 uint32_t ready;
@@ -1466,7 +1502,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                                             if (params.cap_opt_direct_cache) {
                                                 const int32_t vic = params.victim_of[slot - params.cache_slots];
                                                 if (vic >= 0) token_indices[buf_idx][local_row] = -vic - 1;
-                                    else if (params.cache_only) token_indices[buf_idx][local_row] = params.unique_pages[slot - params.cache_slots];
+                                                else if (params.cache_only && vic == -1) token_indices[buf_idx][local_row] = params.unique_pages[slot - params.cache_slots];
                                             }
                                         }
                                     }
@@ -1478,12 +1514,14 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                                 if (in_tile >= B_TOPK) continue;
                                 const int page = token_indices[buf_idx][local_row];
                                 const uint32_t slot = page < 0 ? static_cast<uint32_t>(-page - 1) : static_cast<uint32_t>(page);
-                                const auto* kv = (page < 0 ? params.staging : params.ckv) +
-                                                 static_cast<int64_t>(slot) * D_K + idx_in_group * 8;
+                                const auto* kv = (page < 0 ? g_stg_3 : g_ckv_3) + static_cast<int64_t>(slot) * D_K;
                                 if constexpr (!HOST_TILE_GUARD) {
                                     if (is_token_valid[buf_idx][local_row] && page < 0 && slot >= params.cache_slots &&
                                         tile_start == (buf_idx == 0 ? 0 : 4)) {
-                                        const int chunk = static_cast<int>((slot - params.cache_slots) / (HostParams::k_persist_prep_static ? *reinterpret_cast<const uint32_t*>(smem + SCRATCH_TAIL + 316) : fetch_rows));
+                                        const uint32_t ef = HostParams::k_persist_prep_static
+                                            ? *reinterpret_cast<const uint32_t*>(smem + SCRATCH_TAIL + 316)
+                                            : fetch_rows;
+                                        const int chunk = static_cast<int>((slot - params.cache_slots) >> ((ef == 64u) ? 6u : 4u));
                                         if (chunk != last_ready_chunk) {
                                             const uint32_t* flag = flags + chunk;
                                             uint32_t ready;
@@ -1496,8 +1534,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                                         }
                                     }
                                 }
-                                auto swizzled = make_tensor(make_smem_ptr(plan.k[0].data()), SmemLayoutKTiles<1>{});
-                                bf16* destination = &swizzled(in_tile, idx_in_group * 8);
+                                bf16* destination = my_sKV_3[local_row];
                                 CUTE_UNROLL
                                 for (int tile_idx = tile_start; tile_idx < tile_end; ++tile_idx) {
                                     cp_async_cacheglobal_l2_prefetch_256B(
@@ -1562,7 +1599,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
             const int group_idx_4 = idx_in_warpgroup / 8;
             bf16* my_sKV_base_4 = &(make_tensor(make_smem_ptr(plan.k[0].data()), SmemLayoutKTiles<1>{})(group_idx_4, idx_in_group_4 * 8));
             int cur_bar_wait_phase_4 = 1;
-            constexpr bool kRowPipe4 = WARP_HOST && HostParams::k_cache_only_static && !HostParams::k_persist_prep_static;
+            constexpr bool kRowPipe4 = WARP_HOST && HostParams::k_cache_only_static && (!HostParams::k_persist_prep_static || HostParams::k_pre_prep_mode == 2);
             volatile uint32_t* s_rr_4 = reinterpret_cast<volatile uint32_t*>(smem + SCRATCH_TAIL + 320);
             uint32_t p4_iter = 0u;
             bool skip_top_sync = WARP_HOST && !start_mode4 && !kRowPipe4;
@@ -1576,7 +1613,7 @@ __device__ __forceinline__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc_
                         if (p4_iter >= 2u) {
                             while (s_rr_4[4] + 1u < p4_iter) __nanosleep(16);
                         }
-                        const bool _is_w0 = (params.cap_opt_wave0_w > 0u && epoch > 0u && blockIdx.y < params.cap_opt_wave0_w);
+                        const bool _is_w0 = !HostParams::k_persist_prep_static && (params.cap_opt_wave0_w > 0u && epoch > 0u && blockIdx.y < params.cap_opt_wave0_w);
                         if (_is_w0 && p4_iter == 0u) {
                             s_rr_4[slot] = blockIdx.y;
                         } else {

@@ -16,7 +16,6 @@ limitations under the License.
 
 from dataclasses import dataclass
 import functools
-import os
 from typing import List, Literal, Optional, Tuple, Union, overload
 
 import torch
@@ -957,7 +956,8 @@ class BatchMLAPagedAttentionWrapper:
             raise ValueError("cache-only Host MLA requires a pooled cache")
         if self.host_cache_only:
             staging_rows = nnz  # Integer fetch descriptors only.
-        payload_rows = 0 if self.host_cache_only else staging_rows
+        import os as _os; _bstg = int(_os.environ.get("H800_BOPT_BSTAGE_ROWS", "16384")) if _os.environ.get("H800_BOPT_BSTAGE") == "1" else 0
+        payload_rows = _bstg if self.host_cache_only else staging_rows
         if cache is not None and cache["num_rows"] != rows:
             raise ValueError("set_host_cache pools must cover exactly the planned rows")
         num_pools = cache["num_pools"] if cache is not None else 0
@@ -997,13 +997,10 @@ class BatchMLAPagedAttentionWrapper:
                 ),
                 torch.zeros(max(1, key[1]), **int32),
                 torch.empty(max(1, nnz), **int32),
-                # The Hopper 128-row prepare path writes a second
-                # per-row sparse claim list after the dense unique IDs.
-                torch.empty(max(1, nnz * (2 if rows == 128 else 1)), **int32),
+                torch.empty(max(1, nnz), **int32),
                 torch.zeros(
                     4 + 4 * rows + 1 + partials + (staging_rows + 15) // 16 + rows * (num_heads // 64) + partials
-                    + num_pools + rows
-                    + (14 if self.host_cache_only and os.getenv("NVLINK_POOLED") == "1" else 0),
+                    + num_pools + rows,
                     **int32,
                 ),
                 torch.empty((partials * 64, 512), dtype=q_nope.dtype, device=self.device),

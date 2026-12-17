@@ -126,6 +126,8 @@ struct MLAHostBatchParams {
   bool return_lse_base_on_e;
   uint32_t cap_lru_ctas = 0;
   bool cap_row_prep = false;
+  bool cap_opt_zr = false;
+  uint16_t cap_bstage_rows = 0;
   uint32_t cap_prefix_rows = 0;
   uint32_t cap_adaptive_fetch_limit = 0;
   uint32_t cap_warp_host = 0;
@@ -156,6 +158,8 @@ struct MLAHostBatchParams {
   uint32_t cap_warp_wave_p = 4;
   bool cap_opt_early_avail = true;
   bool cap_opt_async_meta = false;
+  bool cap_opt_exact_meta = false;
+  bool cap_opt_all_cta_meta = false;
 };
 
 namespace mla {
@@ -187,6 +191,7 @@ struct FlashPipeParams : HopperHostBatchParams<Params> {
   static constexpr uint32_t opt_mask = OPT_MASK;
   static constexpr bool k_cache_only_static = false;
   static constexpr bool k_persist_prep_static = false;
+  static constexpr int k_pre_prep_mode = 0;
 };
 template <typename Base>
 struct CacheOnlyWarpParams : FlashPipeParams<Base, 2239u> {
@@ -196,9 +201,10 @@ struct CacheOnlyWarpParams : FlashPipeParams<Base, 2239u> {
   static constexpr bool cap_opt_pre_sync_lru = false;
   static constexpr bool k_cache_only_static = true;
 };
-template <typename Base>
+template <typename Base, int PRE_PREP = 0>
 struct PersistCacheOnlyParams : CacheOnlyWarpParams<Base> {
   static constexpr bool k_persist_prep_static = true;
+  static constexpr int k_pre_prep_mode = PRE_PREP;
 };
 template <typename Base>
 struct FlashPipeTraits : Base {
@@ -2493,7 +2499,7 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
     };
 
     const uint32_t n_timers = (params.cap_opt_wave0_w & 1u) ? 2u : 1u;
-    const uint32_t timer_off = (params.num_pools * 8192u + 31u) & ~31u;
+    const uint32_t timer_off = (params.num_pools * 16384u + 31u) & ~31u;
     const uint32_t timer_ns_off = timer_off + 2048u;
     const bool use_decoupled_timer =
         fifo && use_pend && kCacheOnly && Params::k_persist_prep_static &&
@@ -2562,9 +2568,22 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
       return;
     }
 
+    const uint32_t dyn_rpm = (params.cap_opt_wave0_w >> 8u) & 0xffffu;
+    const uint32_t eff_movers = (dyn_rpm > 0u)
+        ? min(movers, max(use_decoupled_timer ? (n_timers + 16u) : 16u,
+                          (use_decoupled_timer ? n_timers : 0u) + ceil_div(count, dyn_rpm)))
+        : movers;
+    if (mover_rank >= eff_movers) return;
     const uint32_t copy_rank = use_decoupled_timer ? (mover_rank - n_timers) : mover_rank;
-    const uint32_t copy_stride = use_decoupled_timer ? (movers - n_timers) : movers;
+    const uint32_t copy_stride = use_decoupled_timer ? (eff_movers - n_timers) : eff_movers;
     if (copy_rank >= chunks) return;
+
+    constexpr uint32_t kBStageVicOffU32 = 2228224u;
+    constexpr uint32_t kBStageDefOffU32 = 2260992u;
+    constexpr uint32_t kMaxBDefPerMover = 1024u;
+    if constexpr (kCacheOnly) {
+      if (lane == 0u) *reinterpret_cast<uint32_t*>(scratch + 256) = 0u;
+    }
 
     uint32_t def_done = 0u;
     for (uint32_t chunk = copy_rank; chunk < chunks; chunk += copy_stride) {
@@ -2594,17 +2613,23 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
         const IdType my_pg = my_valid ? p_unique[my_slot] : 0;
         int32_t my_vic = -1;
         bool my_def = false;
+        uint32_t my_shard = 0u;
+        bool my_ready = false;
         if (caching && my_valid) {
           if (params.cache_only) {
             if (cache_stripe) {
-              const uint32_t shard = (params.num_pools & (params.num_pools - 1u)) == 0u
+              my_shard = (params.num_pools & (params.num_pools - 1u)) == 0u
                   ? (my_slot & (params.num_pools - 1u)) : (my_slot % params.num_pools);
-              if (!pool_is_ready(shard)) {
-                while (host_batch_ld_acquire(p_pool_flags + shard) != epoch + 1) __nanosleep(32);
-                if (shard < 64u) ready_lo |= (1ull << shard);
-                else if (shard < 128u) ready_hi |= (1ull << (shard - 64u));
+              my_ready = pool_is_ready(my_shard);
+              if (my_ready) {
+                my_vic = p_victim_of[my_slot];
+              } else if (kCacheOnly && params.cap_bstage_rows > 0u && mover_rank < 64u &&
+                         my_slot < params.cap_bstage_rows &&
+                         (*reinterpret_cast<const uint32_t*>(scratch + 256) + 32u) <= kMaxBDefPerMover) {
+                const int32_t prev = atomicCAS(p_victim_of + my_slot, -2, -3);
+                my_vic = (prev == -2) ? -3 : prev;
+                my_ready = true;
               }
-              my_vic = p_victim_of[my_slot];
             } else {
               my_vic = await_cache_slot(p_victim_of + my_slot);
             }
@@ -2629,10 +2654,12 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
         auto issue_dma = [&](uint32_t s_idx, uint32_t st) {
           const IdType pg = __shfl_sync(0xffffffff, my_pg, s_idx);
           const uint4* src = reinterpret_cast<const uint4*>(p_ckv + static_cast<int64_t>(pg) * 576);
-          const int32_t dest = __shfl_sync(0xffffffff, my_vic, s_idx);
-          if (params.cache_only && dest < 0) {
-            asm volatile("cp.async.commit_group;" ::: "memory");
-            return;
+          if (params.cache_only && !cache_stripe) {
+            const int32_t dest = __shfl_sync(0xffffffff, my_vic, s_idx);
+            if (dest < 0) {
+              asm volatile("cp.async.commit_group;" ::: "memory");
+              return;
+            }
           }
           const uint32_t dst_addr = smem_base + st * BYTES;
           asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;"
@@ -2649,6 +2676,12 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
         const uint32_t preload = min(bn, STAGES - 1u);
         for (uint32_t s = 0; s < preload; ++s) {
           issue_dma(s, s);
+        }
+        if (params.cache_only && cache_stripe && my_valid && !my_ready) {
+          while (host_batch_ld_acquire(p_pool_flags + my_shard) != epoch + 1) __nanosleep(32);
+          if (my_shard < 64u) ready_lo |= (1ull << my_shard);
+          else if (my_shard < 128u) ready_hi |= (1ull << (my_shard - 64u));
+          my_vic = p_victim_of[my_slot];
         }
         uint32_t st = 0u;
         for (uint32_t s = 0; s < bn; ++s) {
@@ -2668,7 +2701,7 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
           const uint32_t s_addr = smem_base + st * BYTES;
           const uint32_t slot = c_begin + off + s;
           const int32_t vic = __shfl_sync(0xffffffff, my_vic, s);
-          if (params.cache_only && vic < 0) {
+          if (params.cache_only && vic == -1) {
             st = (st + 1u == STAGES) ? 0u : (st + 1u);
             continue;
           }
@@ -2711,6 +2744,19 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
           st = (st + 1u == STAGES) ? 0u : (st + 1u);
         }
 
+        if constexpr (kCacheOnly) {
+          const uint32_t bs_mask = __ballot_sync(0xffffffffu, my_valid && my_vic == -3);
+          if (bs_mask) {
+            const uint32_t cur_nb = *reinterpret_cast<const uint32_t*>(scratch + 256);
+            if (my_valid && my_vic == -3) {
+              const uint32_t bs_rank = __popc(bs_mask & ((1u << lane) - 1u));
+              uint32_t* const bdef = reinterpret_cast<uint32_t*>(params.partial_o) + kBStageDefOffU32 +
+                  (mover_rank & 63u) * kMaxBDefPerMover;
+              bdef[cur_nb + bs_rank] = my_slot;
+            }
+            if (lane == 0u) *reinterpret_cast<uint32_t*>(scratch + 256) = cur_nb + __popc(bs_mask);
+          }
+        }
         if (my_valid) {
           asm volatile("st.weak.global.cs.u32 [%0], %1;"
                        :: "l"(p_host_slot + (my_pg - p_host_start)), "r"(0u) : "memory");
@@ -2776,16 +2822,6 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
             ++p_cnt;
           }
         }
-        if constexpr (!kCacheOnly) if (caching && def_done < n_def) {
-          const uint32_t dc = s_def_chunks[def_done];
-          const uint32_t p0 = static_cast<uint32_t>(p_slot_pool[dc * rows]);
-          const bool ok = __shfl_sync(0xffffffff, lane == 0 ? int(pool_is_ready(p0)) : 0, 0) != 0;
-          if (ok) {
-            drain_deferred_one(dc);
-            ++def_done;
-            drain_pend_ready();
-          }
-        }
       } else {
         if (lane == 0) {
           wait_token(ready_ns);
@@ -2795,7 +2831,6 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
         }
       }
     }
-    // Drain any remaining pending flags while opportunistically finishing deferred writebacks!
     if (use_pend && !use_decoupled_timer) {
       while (__shfl_sync(0xffffffff, p_cnt, 0) > 0u) {
         if constexpr (!kCacheOnly) if (caching && def_done < n_def) {
@@ -2825,6 +2860,117 @@ __device__ __forceinline__ void warp_stage_host_batch_tma_impl(const Params& par
       __threadfence();
     }
     }
+    if constexpr (kCacheOnly) {
+      const uint32_t n_bdef = *reinterpret_cast<const uint32_t*>(scratch + 256);
+      if (n_bdef > 0u) {
+#ifdef FLASHINFER_FAR_EMU
+        if (params.cap_opt_profile_phases && lane == 0u) {
+          atomicAdd(reinterpret_cast<uint32_t*>(params.partial_lse) + 280u, n_bdef);
+        }
+#endif
+        const int32_t* const bstage_vic = reinterpret_cast<const int32_t*>(params.partial_o) + kBStageVicOffU32;
+        const uint32_t* const bdef = reinterpret_cast<const uint32_t*>(params.partial_o) + kBStageDefOffU32 +
+            (mover_rank & 63u) * kMaxBDefPerMover;
+        for (uint32_t d_base = 0u; d_base < n_bdef; d_base += 32u) {
+          const uint32_t bn = min(32u, n_bdef - d_base);
+          const bool mv = (lane < bn);
+          const uint32_t m_sl = mv ? bdef[d_base + lane] : 0u;
+          int32_t m_vic = -1;
+          IdType m_pg = 0;
+          if (mv) {
+            const uint32_t m_sh = (params.num_pools & (params.num_pools - 1u)) == 0u
+                ? (m_sl & (params.num_pools - 1u)) : (m_sl % params.num_pools);
+            if (!pool_is_ready(m_sh)) {
+              while (host_batch_ld_acquire(p_pool_flags + m_sh) != epoch + 1) __nanosleep(32);
+              if (m_sh < 64u) ready_lo |= (1ull << m_sh);
+              else if (m_sh < 128u) ready_hi |= (1ull << (m_sh - 64u));
+            }
+            m_vic = bstage_vic[m_sl];
+            m_pg = p_unique[m_sl];
+          }
+          auto issue_dr = [&](uint32_t s_idx, uint32_t st) {
+            const int32_t dv = __shfl_sync(0xffffffffu, m_vic, s_idx);
+            if (dv < 0) {
+              asm volatile("cp.async.commit_group;" ::: "memory");
+              return;
+            }
+            const uint32_t dsl = __shfl_sync(0xffffffffu, m_sl, s_idx);
+            const uint4* src = reinterpret_cast<const uint4*>(p_staging + static_cast<int64_t>(p_cache_slots + dsl) * 576);
+            const uint32_t dst_addr = smem_base + st * BYTES;
+            asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" :: "r"(dst_addr + lane * 16u), "l"(src + lane) : "memory");
+            asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" :: "r"(dst_addr + (lane + 32u) * 16u), "l"(src + lane + 32u) : "memory");
+            if (lane < 8u) {
+              asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" :: "r"(dst_addr + (lane + 64u) * 16u), "l"(src + lane + 64u) : "memory");
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+          };
+          const uint32_t preload = min(bn, STAGES - 1u);
+          for (uint32_t s = 0u; s < preload; ++s) issue_dr(s, s);
+          uint32_t st = 0u;
+          for (uint32_t s = 0u; s < bn; ++s) {
+            if (s + preload < bn) {
+              const uint32_t next_st = (st + preload >= STAGES) ? (st + preload - STAGES) : (st + preload);
+              issue_dr(s + preload, next_st);
+              asm volatile("cp.async.wait_group 5;" ::: "memory");
+            } else {
+              const uint32_t rem = bn - 1u - s;
+              if (rem == 0u) asm volatile("cp.async.wait_group 0;" ::: "memory");
+              else if (rem == 1u) asm volatile("cp.async.wait_group 1;" ::: "memory");
+              else if (rem == 2u) asm volatile("cp.async.wait_group 2;" ::: "memory");
+              else if (rem == 3u) asm volatile("cp.async.wait_group 3;" ::: "memory");
+              else asm volatile("cp.async.wait_group 4;" ::: "memory");
+            }
+            __syncwarp();
+            const int32_t dv = __shfl_sync(0xffffffffu, m_vic, s);
+            if (dv >= 0) {
+              const uint32_t s_addr = smem_base + st * BYTES;
+              uint4* dst = reinterpret_cast<uint4*>(p_staging + static_cast<int64_t>(dv) * 576);
+              uint4 d0, d1, d2;
+              asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(d0.x), "=r"(d0.y), "=r"(d0.z), "=r"(d0.w) : "r"(s_addr + lane * 16u));
+              asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(d1.x), "=r"(d1.y), "=r"(d1.z), "=r"(d1.w) : "r"(s_addr + (lane + 32u) * 16u));
+              if (lane < 8u) {
+                asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(d2.x), "=r"(d2.y), "=r"(d2.z), "=r"(d2.w) : "r"(s_addr + (lane + 64u) * 16u));
+              }
+              asm volatile("st.weak.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(dst + lane), "r"(d0.x), "r"(d0.y), "r"(d0.z), "r"(d0.w) : "memory");
+              asm volatile("st.weak.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(dst + lane + 32u), "r"(d1.x), "r"(d1.y), "r"(d1.z), "r"(d1.w) : "memory");
+              if (lane < 8u) {
+                asm volatile("st.weak.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(dst + lane + 64u), "r"(d2.x), "r"(d2.y), "r"(d2.z), "r"(d2.w) : "memory");
+              }
+            }
+            st = (st + 1u == STAGES) ? 0u : (st + 1u);
+          }
+          if (mv && m_vic >= 0) {
+            const int32_t old = __ldg(p_slot_page + m_vic);
+            if (old >= 0) {
+              asm volatile("st.weak.global.cs.s32 [%0], %1;" :: "l"(p_resident + (old - p_host_start)), "r"(-1) : "memory");
+            }
+            asm volatile("st.weak.global.cs.s32 [%0], %1;" :: "l"(p_resident + (m_pg - p_host_start)), "r"(m_vic) : "memory");
+            asm volatile("st.weak.global.cs.s32 [%0], %1;" :: "l"(p_slot_page + m_vic), "r"(static_cast<int32_t>(m_pg)) : "memory");
+          }
+        }
+        __syncwarp();
+        if (lane == 0u) __threadfence();
+        __syncwarp();
+        for (uint32_t d = lane; d < n_bdef; d += 32u) {
+          const uint32_t sl = bdef[d];
+          p_victim_of[sl] = bstage_vic[sl];
+        }
+        __syncwarp();
+        if (lane == 0u) __threadfence();
+      }
+    }
+#ifdef FLASHINFER_FAR_EMU
+    if (params.cap_opt_profile_phases && lane == 0u) {
+      const uint32_t expected_done = min(chunks, copy_stride);
+      if (atomicAdd(reinterpret_cast<uint32_t*>(params.partial_lse) + 279u, 1u) + 1u == expected_done) {
+        unsigned long long t5;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t5));
+        reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[5] = t5;
+        reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[6] =
+            static_cast<unsigned long long>(reinterpret_cast<uint32_t*>(params.partial_lse)[280]);
+      }
+    }
+#endif
     if (blockIdx.y == gridDim.y - 1) {
       for (uint32_t slot = count + lane; slot < unique; slot += 32u) {
         p_host_slot[p_unique[slot] - p_host_start] = 0;
@@ -3904,12 +4050,12 @@ __device__ __forceinline__ void prepare_rows_range_persist(const Params& params,
 
 template <typename KTraits, typename Params>
 __device__ __forceinline__ void resolve_rows_persist(const Params& params, uint8_t* smem,
-                                                     uint32_t* ctrl) {
+                                                     uint32_t* ctrl,
+                                                     bool write_victim_sentinel = true) {
   using IdType = typename Params::IdType;
   constexpr uint32_t THREADS = KTraits::NUM_THREADS;
   const uint32_t tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;
-  const uint32_t wg = tid >> 7u;         // 0..2 (3 warpgroups of 128 threads)
-  const uint32_t wtid = tid & 127u;      // 0..127
+  const uint32_t lane = tid & 31u;
   const uint32_t units = params.num_rows;
   const IdType host_start = params.host_page_start;
   const uint32_t stg_cap = params.staging_capacity;
@@ -3917,7 +4063,6 @@ __device__ __forceinline__ void resolve_rows_persist(const Params& params, uint8
 
   const bool use_smem_base = (units < 4096u);
   uint32_t* const s_base = reinterpret_cast<uint32_t*>(smem);
-  __shared__ uint32_t s_wg_row[THREADS / 128u];
   if (use_smem_base) {
     for (uint32_t r = tid; r <= units; r += THREADS) {
       s_base[r] = __ldg(params.row_slot_base + r);
@@ -3928,11 +4073,9 @@ __device__ __forceinline__ void resolve_rows_persist(const Params& params, uint8
     return use_smem_base ? s_base[owner] : __ldg(params.row_slot_base + owner);
   };
 
-  const uint32_t bar_id = 2u + wg;
+  // 1-warp-per-row dynamic claiming (12 warps/CTA, ZERO bar.sync!)
   for (;;) {
-    if (wtid == 0u) s_wg_row[wg] = atomicAdd(ctrl + 13, 1u);
-    asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
-    const uint32_t row = s_wg_row[wg];
+    const uint32_t row = __shfl_sync(0xffffffffu, (lane == 0u) ? atomicAdd(ctrl + 13, 1u) : 0u, 0);
     if (row >= units) break;
     const uint32_t host = params.state[kHostBatchHostCounts + row];
     if (host == 0u) continue;
@@ -3940,8 +4083,8 @@ __device__ __forceinline__ void resolve_rows_persist(const Params& params, uint8
     const bool rev = params.cap_opt_rev_host && host <= 2048u;
     if (rev) {
       const uint32_t half = (host + 1u) >> 1u;
-      for (uint32_t j0 = wtid; j0 < half; j0 += 256u) {
-        const uint32_t j1 = j0 + 128u;
+      for (uint32_t j0 = lane; j0 < half; j0 += 64u) {
+        const uint32_t j1 = j0 + 32u;
         const bool v1 = (j1 < half);
         const uint32_t k0 = host - 1u - j0;
         const uint32_t k1 = host - 1u - j1;
@@ -3979,35 +4122,33 @@ __device__ __forceinline__ void resolve_rows_persist(const Params& params, uint8
 
         if (ow_l0 == row) {
           params.unique_pages[sl_l0] = cl0;
-          if (fl0 && sl_l0 < stg_cap) params.victim_of[sl_l0] = -2;
+          if (write_victim_sentinel && fl0 && sl_l0 < stg_cap) params.victim_of[sl_l0] = -2;
         }
         if (vr0 && ow_r0 == row) {
           params.unique_pages[sl_r0] = cr0;
-          if (fr0 && sl_r0 < stg_cap) params.victim_of[sl_r0] = -2;
+          if (write_victim_sentinel && fr0 && sl_r0 < stg_cap) params.victim_of[sl_r0] = -2;
         }
         if (v1 && ow_l1 == row) {
           params.unique_pages[sl_l1] = cl1;
-          if (fl1 && sl_l1 < stg_cap) params.victim_of[sl_l1] = -2;
+          if (write_victim_sentinel && fl1 && sl_l1 < stg_cap) params.victim_of[sl_l1] = -2;
         }
         if (vr1 && ow_r1 == row) {
           params.unique_pages[sl_r1] = cr1;
-          if (fr1 && sl_r1 < stg_cap) params.victim_of[sl_r1] = -2;
+          if (write_victim_sentinel && fr1 && sl_r1 < stg_cap) params.victim_of[sl_r1] = -2;
         }
 
         const IdType out_l0 = sl_l0 < stg_cap ? host_batch_staged_entry(params, sl_l0) : cl0;
-        const IdType out_r0 = vr0 ? (sl_r0 < stg_cap ? host_batch_staged_entry(params, sl_r0) : cr0) : 0;
-        const IdType out_l1 = v1 ? (sl_l1 < stg_cap ? host_batch_staged_entry(params, sl_l1) : cl1) : 0;
-        const IdType out_r1 = vr1 ? (sl_r1 < stg_cap ? host_batch_staged_entry(params, sl_r1) : cr1) : 0;
+        const IdType out_r0 = sl_r0 < stg_cap ? host_batch_staged_entry(params, sl_r0) : cr0;
+        const IdType out_l1 = sl_l1 < stg_cap ? host_batch_staged_entry(params, sl_l1) : cl1;
+        const IdType out_r1 = sl_r1 < stg_cap ? host_batch_staged_entry(params, sl_r1) : cr1;
 
         params.remap[begin + k0] = out_l0;
         if (vr0) params.remap[begin + j0] = out_r0;
-        if (v1) {
-          params.remap[begin + k1] = out_l1;
-          if (vr1) params.remap[begin + j1] = out_r1;
-        }
+        if (v1) params.remap[begin + k1] = out_l1;
+        if (vr1) params.remap[begin + j1] = out_r1;
       }
     } else {
-      for (uint32_t j = wtid; j < host; j += 128u) {
+      for (uint32_t j = lane; j < host; j += 32u) {
         const IdType pg = params.remap[begin + j];
         const bool is_first = (pg & kHostBatchOwnerBit) != 0;
         const IdType clean_pg = pg & ~kHostBatchOwnerBit;
@@ -4016,7 +4157,7 @@ __device__ __forceinline__ void resolve_rows_persist(const Params& params, uint8
         const uint32_t slot = get_base(owner) + (claim & kRankMask);
         if (owner == row) {
           params.unique_pages[slot] = clean_pg;
-          if (is_first && slot < stg_cap) params.victim_of[slot] = -2;
+          if (write_victim_sentinel && is_first && slot < stg_cap) params.victim_of[slot] = -2;
         }
         const IdType out_val = slot < stg_cap ? host_batch_staged_entry(params, slot) : clean_pg;
         if (slot < stg_cap || is_first) params.remap[begin + j] = out_val;
@@ -4031,102 +4172,79 @@ __device__ __forceinline__ void count_available_slots_dyn(const Params& params, 
                                                           uint32_t* scratch, uint32_t* ctrl) {
   const uint32_t count = min(unique, params.staging_capacity);
   if (count == 0u) return;
-  const uint32_t wg = tid >> 7u;        // 0..2 (3 independent 128-thread warpgroups!)
-  const uint32_t wtid = tid & 127u;     // 0..127
-  const uint32_t lane = wtid & 31u;     // 0..31
-  const uint32_t wwarp = wtid >> 5u;    // 0..3
-  const uint32_t bar_id = 2u + wg;      // 2, 3, 4
+  const uint32_t lane = tid & 31u;
   const uint32_t need_per_pool = ceil_div(count, params.num_pools);
   const uint32_t target_stamp = epoch + 1u;
-  const bool vec4_ok = ((params.pool_capacity & 3u) == 0u) &&
-                       ((reinterpret_cast<uintptr_t>(params.slot_stamp) & 15u) == 0u);
   auto* const counts = reinterpret_cast<uint32_t*>(params.partial_lse);
-  // Use scratch + 4096u (16 KB offset) so it never overlaps resolve_rows_persist's s_base[0..4095]!
-  uint32_t* const wsc = scratch + 4096u + wg * 8u;
-  __shared__ uint32_t s_wg_pool[3];
+  const bool cand_enabled = Params::k_cache_only_static && params.cap_opt_fast_lru &&
+      (static_cast<uint64_t>(params.num_pools) * 16384u <=
+       static_cast<uint64_t>(params.partial_capacity) * 16384u);
 
   for (;;) {
-    if (wtid == 0u) s_wg_pool[wg] = atomicAdd(ctrl + 11, 1u);
-    asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
-    const uint32_t pool = s_wg_pool[wg];
+    const uint32_t pool = __shfl_sync(0xffffffffu, (lane == 0u) ? atomicAdd(ctrl + 11, 1u) : 0u, 0);
     if (pool >= params.num_pools) break;
     const uint32_t pid = static_cast<uint32_t>(params.pool_id[pool]);
-    if (wtid == 0u && params.num_pools <= 256u) {
+    if (lane == 0u && params.num_pools <= 256u) {
       bool is_fast = false;
-      if (Params::k_cache_only_static && params.cap_opt_fast_lru && epoch > 0u &&
-          (static_cast<uint64_t>(params.num_pools) * 8192u <= static_cast<uint64_t>(params.partial_capacity) * 16384u)) {
-        const uint32_t* rec = reinterpret_cast<const uint32_t*>(params.partial_o) + pid * 8192u;
+      if (cand_enabled && epoch > 0u) {
+        const uint32_t* rec = reinterpret_cast<const uint32_t*>(params.partial_o) + pid * 16384u;
         if (rec[0] == epoch) {
           const uint32_t head = rec[1], len = rec[2];
-          if (len > head && (len - head) >= need_per_pool + 64u) is_fast = true;
+          const bool stagger = (params.cap_opt_wave0_w & 64u) != 0u;
+          const uint32_t min_rem = stagger
+              ? max(need_per_pool + 64u, 512u)
+              : max(need_per_pool + 64u, min(len >> 2u, 3072u));
+          if (len > head && (len - head) >= min_rem) is_fast = true;
+          else if (!stagger) atomicAdd(ctrl + 17, 1u);
         }
       }
       uint32_t* const lru_order = reinterpret_cast<uint32_t*>(params.partial_lse) + 1600u;
-      if (!is_fast) {
-        lru_order[atomicAdd(ctrl + 7, 1u)] = pool;
-      } else {
-        lru_order[params.num_pools - 1u - atomicAdd(ctrl + 9, 1u)] = pool;
-      }
+      if (!is_fast) lru_order[atomicAdd(ctrl + 7, 1u)] = pool;
+      else lru_order[params.num_pools - 1u - atomicAdd(ctrl + 9, 1u)] = pool;
     }
     const uint32_t base = pid * params.pool_capacity;
+    uint32_t av = 0u;
+    bool early = false;
     if (params.cap_opt_early_avail && params.pool_capacity >= 512u) {
-      uint32_t av = 0u;
-      constexpr uint32_t kChunk = 512u;  // 128 threads x 4 = 512 slots/iter (1 uint4 load/thread!)
-      const uint4* const st4 = reinterpret_cast<const uint4*>(params.slot_stamp + base);
-      for (uint32_t base_i = 0u; base_i < params.pool_capacity; base_i += kChunk) {
-        const uint32_t end_i = min(params.pool_capacity, base_i + kChunk);
-        if (vec4_ok) {
-          const uint32_t idx4 = (base_i >> 2u) + wtid;
-          if (idx4 < (end_i >> 2u)) {
-            const uint4 v = __ldg(st4 + idx4);
-            av += (v.x != target_stamp) + (v.y != target_stamp) +
-                  (v.z != target_stamp) + (v.w != target_stamp);
+      const uint32_t* const st1 = params.slot_stamp + base;
+      const bool vec2_ok = ((params.pool_capacity & 1u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(st1) & 7u) == 0u);
+      const uint2* const st2 = reinterpret_cast<const uint2*>(st1);
+      for (uint32_t base_i = 0u; base_i < params.pool_capacity; base_i += 512u) {
+        const uint32_t end_i = min(params.pool_capacity, base_i + 512u);
+        uint32_t la = 0u;
+        if (vec2_ok) {
+          const uint32_t b2 = base_i >> 1u;
+          const uint32_t e2 = end_i >> 1u;
+#pragma unroll
+          for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t idx2 = b2 + lane + k * 32u;
+            if (idx2 < e2) {
+              const uint2 v = __ldg(st2 + idx2);
+              la += (v.x != target_stamp) + (v.y != target_stamp);
+            }
           }
         } else {
-          for (uint32_t i = base_i + wtid; i < end_i; i += 128u) {
-            av += (__ldg(params.slot_stamp + base + i) != target_stamp);
+          for (uint32_t i = base_i + lane; i < end_i; i += 32u) {
+            la += (__ldg(st1 + i) != target_stamp);
           }
         }
-        uint32_t warp_a = av;
-        for (int d = 16; d; d >>= 1) warp_a += __shfl_down_sync(0xffffffffu, warp_a, d);
-        if (lane == 0u) wsc[wwarp] = warp_a;
-        asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
-        if (wtid == 0u) {
-          const uint32_t sum = wsc[0] + wsc[1] + wsc[2] + wsc[3];
-          wsc[4] = sum;
-          if (sum >= need_per_pool || end_i >= params.pool_capacity) {
-            counts[pool] = (end_i >= params.pool_capacity) ? sum : (sum | 0x80000000u);
-            atomicMin(counts + params.num_pools, sum);
-          }
-        }
-        asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
-        if (wsc[4] >= need_per_pool) break;
-      }
-      continue;
-    }
-    uint32_t av = 0u;
-    if (vec4_ok) {
-      const uint4* const st4 = reinterpret_cast<const uint4*>(params.slot_stamp + base);
-      const uint32_t c4 = params.pool_capacity >> 2u;
-      for (uint32_t i4 = wtid; i4 < c4; i4 += 128u) {
-        const uint4 v = __ldg(st4 + i4);
-        av += (v.x != target_stamp) + (v.y != target_stamp) +
-              (v.z != target_stamp) + (v.w != target_stamp);
+        for (int d = 16; d; d >>= 1) la += __shfl_down_sync(0xffffffffu, la, d);
+        av += __shfl_sync(0xffffffffu, la, 0);
+        if (av >= need_per_pool) { early = true; break; }
       }
     } else {
-      for (uint32_t i = wtid; i < params.pool_capacity; i += 128u) {
-        av += (__ldg(params.slot_stamp + base + i) != target_stamp);
+      uint32_t la = 0u;
+      for (uint32_t i = lane; i < params.pool_capacity; i += 32u) {
+        la += (__ldg(params.slot_stamp + base + i) != target_stamp);
       }
+      for (int d = 16; d; d >>= 1) la += __shfl_down_sync(0xffffffffu, la, d);
+      av = __shfl_sync(0xffffffffu, la, 0);
     }
-    for (int d = 16; d; d >>= 1) av += __shfl_down_sync(0xffffffffu, av, d);
-    if (lane == 0u) wsc[wwarp] = av;
-    asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
-    if (wtid == 0u) {
-      const uint32_t sum = wsc[0] + wsc[1] + wsc[2] + wsc[3];
-      counts[pool] = sum;
-      atomicMin(counts + params.num_pools, sum);
+    if (lane == 0u) {
+      counts[pool] = early ? (av | 0x80000000u) : av;
+      atomicMin(counts + params.num_pools, av);
     }
-    asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
   }
 }
 
@@ -4139,8 +4257,12 @@ __device__ __forceinline__ void warp_persistent_meta_and_move(const Params& para
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t stamp = epoch + 1u;
     const uint32_t* ctrl = reinterpret_cast<const uint32_t*>(params.partial_lse) + 256u;
+    const bool par_meta = false;
     if (lane == 0u) {
       while (host_batch_ld_acquire(ctrl + 6) != stamp) __nanosleep(32);
+      if (par_meta && params.state[kHostBatchUnique] > 0u) {
+        while (host_batch_ld_acquire(ctrl + 21) != stamp) __nanosleep(16);
+      }
     }
     __syncwarp();
     const uint32_t unique = params.state[kHostBatchUnique];
@@ -4933,7 +5055,8 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
                                                 uint32_t pool, uint32_t epoch, uint32_t unique,
                                                 const uint32_t* row_base = nullptr,
                                                 uint32_t explicit_first = 0xffffffffu,
-                                                uint32_t explicit_last = 0xffffffffu) {
+                                                uint32_t explicit_last = 0xffffffffu,
+                                                bool force_refill = false) {
   constexpr uint32_t THREADS = KTraits::NUM_THREADS;
   const uint32_t tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;
   const uint32_t lane = tid % 32;
@@ -4993,14 +5116,25 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
       : (explicit_last != 0xffffffffu
           ? explicit_last : min(slot_base(params.pool_row_start[pool + 1]), count));
   }
-  constexpr uint32_t kCandStride = 8192u;
-  constexpr uint32_t kCandCap = 8184u;
+  constexpr uint32_t kCandStride = 16384u;
+  constexpr uint32_t kCandCap = 16376u;
   const uint32_t pid = static_cast<uint32_t>(params.pool_id[pool]);
   const bool cand_enabled = Params::k_cache_only_static && params.cap_opt_fast_lru &&
       (static_cast<uint64_t>(params.num_pools) * kCandStride <=
        static_cast<uint64_t>(params.partial_capacity) * 16384u);
   uint32_t* cand_rec = cand_enabled
       ? (reinterpret_cast<uint32_t*>(params.partial_o) + pid * kCandStride) : nullptr;
+  const uint32_t bstage_cap = (Params::k_cache_only_static && stripe) ? params.cap_bstage_rows : 0u;
+  int32_t* const bstage_vic = reinterpret_cast<int32_t*>(params.partial_o) + 2228224u;
+  auto emit_stripe_victim = [&](uint32_t dst_idx, int32_t vslot) {
+    if (bstage_cap > 0u && dst_idx < bstage_cap) {
+      if (atomicCAS(params.victim_of + dst_idx, -2, vslot) == -3) {
+        bstage_vic[dst_idx] = vslot;
+      }
+    } else {
+      params.victim_of[dst_idx] = vslot;
+    }
+  };
   if (first == last) {
     if (tid == 0) {
       if (cand_enabled && epoch > 0u && cand_rec[0] == epoch) cand_rec[0] = epoch + 1u;
@@ -5023,51 +5157,31 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
 
       // Fast O(miss) exact LRU path using previous step's sorted cold candidates.
       if constexpr (Params::k_cache_only_static) {
-        if (cand_enabled && stripe && epoch > 0u && cand_rec[0] == epoch && !(params.cap_opt_async_meta && (last - first) <= 512u)) {
+        if (!force_refill && cand_enabled && stripe && epoch > 0u && cand_rec[0] == epoch) {
           const uint32_t need = last - first;
           const uint32_t head = cand_rec[1];
           const uint32_t len = cand_rec[2];
           const uint32_t t_hi = cand_rec[3];
           const uint32_t rem = len > head ? (len - head) : 0u;
           if (rem >= need) {
-            // Fast 2-item/thread windowed scan over first <= 768 candidates (99.9% hit!)
-            const uint32_t win = min(rem, max(need * 2u, THREADS * 2u));
-            if (win <= THREADS * 2u) {
-              uint32_t c0 = 0u, c1 = 0u;
-              uint32_t ok_mask = 0u;
-              const uint32_t t_base = tid * 2u;
-              if (t_base < win) {
-                c0 = __ldg(cand_rec + 4u + head + t_base);
-                if (__ldg(stamps + c0) <= t_hi) ok_mask |= 1u;
+            // Ultra-fast 1-item/thread pass (384 candidates -> 50% fewer random loads for need <= 280!)
+            if (need <= 280u) {
+              const uint32_t win1 = min(rem, THREADS);
+              uint32_t c0 = 0u;
+              uint32_t ok = 0u;
+              if (tid < win1) {
+                c0 = __ldg(cand_rec + 4u + head + tid);
+                ok = (__ldg(stamps + c0) <= t_hi) ? 1u : 0u;
               }
-              if (t_base + 1u < win) {
-                c1 = __ldg(cand_rec + 4u + head + t_base + 1u);
-                if (__ldg(stamps + c1) <= t_hi) ok_mask |= 2u;
-              }
-              const uint2 scan = host_batch_thread_scan<THREADS>(__popc(ok_mask), warp_sums);
-              if (scan.y >= need) {
-                uint32_t pos = scan.x;
-                if (ok_mask & 1u) {
-                  if (pos < need) {
-                    const int32_t slot = static_cast<int32_t>(base + c0);
-                    asm volatile("st.weak.global.cs.u32 [%0], %1;" :: "l"(params.slot_stamp + slot), "r"(stamp) : "memory");
-                    asm volatile("st.weak.global.cs.s32 [%0], %1;" :: "l"(params.victim_of + (first + pos) * params.num_pools + pool), "r"(slot) : "memory");
-                    if (pos + 1u == need) {
-                      cand_rec[1] = head + t_base + 1u;
-                      cand_rec[0] = epoch + 1u;
-                    }
-                  }
-                  ++pos;
-                }
-                if (ok_mask & 2u) {
-                  if (pos < need) {
-                    const int32_t slot = static_cast<int32_t>(base + c1);
-                    asm volatile("st.weak.global.cs.u32 [%0], %1;" :: "l"(params.slot_stamp + slot), "r"(stamp) : "memory");
-                    asm volatile("st.weak.global.cs.s32 [%0], %1;" :: "l"(params.victim_of + (first + pos) * params.num_pools + pool), "r"(slot) : "memory");
-                    if (pos + 1u == need) {
-                      cand_rec[1] = head + t_base + 2u;
-                      cand_rec[0] = epoch + 1u;
-                    }
+              const uint2 scan1 = host_batch_thread_scan<THREADS>(ok, warp_sums);
+              if (scan1.y >= need) {
+                if (ok && scan1.x < need) {
+                  const int32_t slot = static_cast<int32_t>(base + c0);
+                  params.slot_stamp[slot] = stamp;
+                  emit_stripe_victim((first + scan1.x) * params.num_pools + pool, slot);
+                  if (scan1.x + 1u == need) {
+                    cand_rec[1] = head + tid + 1u;
+                    cand_rec[0] = epoch + 1u;
                   }
                 }
                 __syncthreads();
@@ -5079,13 +5193,54 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
               }
               __syncthreads();
             }
-            // Fallback: scan up to min(rem, THREADS * 11u) (= 4224 candidates, always >> need!)
-            {
-              const uint32_t scan_lim = min(rem, THREADS * 11u);
+            // Fast 4-item/thread windowed scan over first <= 1536 candidates (covers up to 98K misses/step!)
+            const uint32_t win = min(rem, max(need * 3u, THREADS * 2u));
+            if (win <= THREADS * 4u) {
+              uint32_t cs[4] = {0u, 0u, 0u, 0u};
               uint32_t ok_mask = 0u;
-              const uint32_t t_base = tid * 11u;
+              const uint32_t items = (win <= THREADS * 2u) ? 2u : 4u;
+              const uint32_t t_base = tid * items;
 #pragma unroll
-              for (uint32_t k = 0; k < 11u; ++k) {
+              for (uint32_t k = 0u; k < 4u; ++k) {
+                if (k < items && t_base + k < win) {
+                  cs[k] = __ldg(cand_rec + 4u + head + t_base + k);
+                  if (__ldg(stamps + cs[k]) <= t_hi) ok_mask |= (1u << k);
+                }
+              }
+              const uint2 scan = host_batch_thread_scan<THREADS>(__popc(ok_mask), warp_sums);
+              if (scan.y >= need) {
+                uint32_t pos = scan.x;
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                  if ((ok_mask >> k) & 1u) {
+                    if (pos < need) {
+                      const int32_t slot = static_cast<int32_t>(base + cs[k]);
+                      params.slot_stamp[slot] = stamp;
+                      emit_stripe_victim((first + pos) * params.num_pools + pool, slot);
+                      if (pos + 1u == need) {
+                        cand_rec[1] = head + t_base + k + 1u;
+                        cand_rec[0] = epoch + 1u;
+                      }
+                    }
+                    ++pos;
+                  }
+                }
+                __syncthreads();
+                if (tid == 0) {
+                  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(params.pool_flags + pool),
+                               "r"(epoch + 1) : "memory");
+                }
+                return;
+              }
+              __syncthreads();
+            }
+            // Fallback: scan up to min(rem, THREADS * 16u) (= 6144 candidates, always >> need!)
+            {
+              const uint32_t scan_lim = min(rem, THREADS * 16u);
+              uint32_t ok_mask = 0u;
+              const uint32_t t_base = tid * 16u;
+#pragma unroll
+              for (uint32_t k = 0; k < 16u; ++k) {
                 const uint32_t j = t_base + k;
                 if (j < scan_lim) {
                   const uint32_t idx = __ldg(cand_rec + 4u + head + j);
@@ -5096,13 +5251,13 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
               if (scan.y >= need) {
                 uint32_t pos = scan.x;
 #pragma unroll
-                for (uint32_t k = 0; k < 11u; ++k) {
+                for (uint32_t k = 0; k < 16u; ++k) {
                   if ((ok_mask >> k) & 1u) {
                     if (pos < need) {
                       const uint32_t idx = __ldg(cand_rec + 4u + head + t_base + k);
                       const int32_t slot = static_cast<int32_t>(base + idx);
                       params.slot_stamp[slot] = stamp;
-                      params.victim_of[(first + pos) * params.num_pools + pool] = slot;
+                      emit_stripe_victim((first + pos) * params.num_pools + pool, slot);
                       if (pos + 1u == need) {
                         cand_rec[1] = head + t_base + k + 1u;
                         cand_rec[0] = epoch + 1u;
@@ -5218,7 +5373,9 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
           }
           if constexpr (Params::k_cache_only_static) {
             if (cand_enabled && stripe && total_evictable > need) {
-              const uint32_t k_target = params.cap_opt_async_meta ? kCandCap : ((params.cap_opt_wave0_w & 8u) ? (3400u + ((pool & 31u) * 20u)) : (7168u + ((pool & 127u) * 8u)));
+              const uint32_t k_target = (params.cap_opt_wave0_w & 64u)
+                  ? (11264u + ((pool & 31u) * 128u))
+                  : ((params.cap_opt_wave0_w & 8u) ? (3400u + ((pool & 31u) * 20u)) : 15360u);
               const uint32_t want_hi = min(need + k_target, total_evictable);
               const uint32_t hi_owner = __ffs(__ballot_sync(0xffffffff, inc >= want_hi)) - 1;
               if (lane == hi_owner) {
@@ -5379,6 +5536,7 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
             const uint32_t dst_staged = stripe ? idx_pos * params.num_pools + pool : (pooled ? shard_slots[pool * shard_stride + idx_pos] : idx_pos);
             if (params.cache_only && !stripe)
               asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(params.victim_of + dst_staged), "r"(slot) : "memory");
+            else if (stripe) emit_stripe_victim(dst_staged, slot);
             else params.victim_of[dst_staged] = slot;
           }
           if constexpr (Params::k_cache_only_static) {
@@ -5391,16 +5549,38 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
                 }
               }
               uint32_t cbit = 0u;
+              const uint32_t cap_round = round_up(capacity, THREADS);
+              const uint32_t lane_mask_lt = (1u << lane) - 1u;
 #pragma unroll 4
-              for (uint32_t i = tid; i < capacity; i += THREADS, ++cbit) {
-                if ((emitted_copy >> cbit) & 1ull) continue;
-                const uint32_t k = keys[i];
-                if (k != ~0u && k >= threshold && k <= t_hi_refill) {
-                  const uint32_t bin = (k == 0u) ? 0u : (511u - (stamp - k));
-                  const uint32_t cpos = (bin > win_bin) ? atomicAdd(warp_hist + warp * BINS + bin, 1u) : atomicAdd(s_bin_cur + win_bin, 1u);
+              for (uint32_t i = tid; i < cap_round; i += THREADS, ++cbit) {
+                const bool in_b = (i < capacity);
+                const bool skip = !in_b || (((emitted_copy >> cbit) & 1ull) != 0ull);
+                const uint32_t k = skip ? ~0u : keys[i];
+                const bool want = (k != ~0u && k >= threshold && k <= t_hi_refill);
+                const uint32_t bin = want ? ((k == 0u) ? 0u : (511u - (stamp - k))) : 511u;
+                const uint32_t m_win = __ballot_sync(0xffffffffu, want && bin == win_bin);
+                uint32_t win_base = 0u;
+                if (m_win) {
+                  if (lane == 0u) win_base = atomicAdd(s_bin_cur + win_bin, __popc(m_win));
+                  win_base = __shfl_sync(0xffffffffu, win_base, 0);
+                }
+                if (want) {
+                  uint32_t cpos;
+                  if (bin == win_bin) {
+                    cpos = win_base + __popc(m_win & lane_mask_lt);
+                  } else {
+                    const uint32_t peers = __match_any_sync(__activemask(), bin);
+                    const uint32_t leader = __ffs(peers) - 1u;
+                    uint32_t b_base = 0u;
+                    if (lane == leader) {
+                      b_base = warp_hist[warp * BINS + bin];
+                      warp_hist[warp * BINS + bin] = b_base + __popc(peers);
+                    }
+                    b_base = __shfl_sync(peers, b_base, leader);
+                    cpos = b_base + __popc(peers & lane_mask_lt);
+                  }
                   if (cpos < cand_len) {
-                    asm volatile("st.weak.global.cs.u32 [%0], %1;"
-                                 :: "l"(cand_rec + 4u + cpos), "r"(i) : "memory");
+                    cand_rec[4u + cpos] = i;
                   }
                 }
               }
@@ -5436,6 +5616,7 @@ __device__ __noinline__ void run_host_batch_lru(const Params& params, uint8_t* s
               const uint32_t dst_staged = stripe ? idx_pos * params.num_pools + pool : (pooled ? shard_slots[pool * shard_stride + idx_pos] : idx_pos);
               if (params.cache_only && !stripe)
               asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(params.victim_of + dst_staged), "r"(slot) : "memory");
+            else if (stripe) emit_stripe_victim(dst_staged, slot);
             else params.victim_of[dst_staged] = slot;
             }
           }
@@ -6423,6 +6604,144 @@ __device__ __forceinline__ uint32_t resolve_host_batch_small_slots(const Params&
 #endif
 
 template <typename KTraits, typename Params>
+__device__ __noinline__ void run_warp_fast_lru_phase(
+    const Params& params, uint8_t* smem, uint32_t* ctrl, uint32_t stamp,
+    uint32_t epoch, uint32_t unique) {
+  const uint32_t tid = (threadIdx.z * blockDim.y + threadIdx.y) * blockDim.x + threadIdx.x;
+  const uint32_t wid = tid >> 5u;
+  const uint32_t lane = tid & 31u;
+  const uint32_t cnt_ea = min(unique, params.staging_capacity);
+  uint32_t* const s_fb = reinterpret_cast<uint32_t*>(smem);
+  if (tid == 0u) s_fb[0] = 0u;
+  __syncthreads();
+
+  uint32_t* const w_sel = reinterpret_cast<uint32_t*>(smem) + 64u + wid * 512u;
+  const uint32_t lower = (1u << lane) - 1u;
+  const uint32_t bstage_cap = params.cap_bstage_rows;
+  int32_t* const bstage_vic = reinterpret_cast<int32_t*>(params.partial_o) + 2228224u;
+
+  for (;;) {
+    const uint32_t pool = __shfl_sync(0xffffffffu, (lane == 0u) ? atomicAdd(ctrl + 12, 1u) : 0u, 0);
+    if (pool >= params.num_pools) break;
+    const uint32_t pid = static_cast<uint32_t>(params.pool_id[pool]);
+    const uint32_t need = (cnt_ea > pool) ? ((cnt_ea - 1u - pool) / params.num_pools + 1u) : 0u;
+    uint32_t* const cand_rec = reinterpret_cast<uint32_t*>(params.partial_o) + pid * 16384u;
+    if (need == 0u) {
+      if (lane == 0u) {
+        if (cand_rec[0] == epoch) cand_rec[0] = epoch + 1u;
+        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(params.pool_flags + pool), "r"(epoch + 1u) : "memory");
+#ifdef FLASHINFER_FAR_EMU
+        if (params.cap_opt_profile_phases && atomicAdd(ctrl + 14, 1u) + 1u == params.num_pools) {
+          unsigned long long t2;
+          asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
+          reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[2] = t2;
+        }
+#endif
+      }
+      continue;
+    }
+    bool ok_fast = false;
+    if (need <= 512u && cand_rec[0] == epoch) {
+      const uint32_t head = cand_rec[1];
+      const uint32_t len = cand_rec[2];
+      const uint32_t t_hi = cand_rec[3];
+      const uint32_t rem = len > head ? (len - head) : 0u;
+      if (rem >= need) {
+        const uint32_t base = pid * params.pool_capacity;
+        const uint32_t* stamps = params.slot_stamp + base;
+        uint32_t found = 0u;
+        uint32_t off = 0u;
+        uint32_t last_idx = 0u;
+        while (found < need && off < rem) {
+          const uint32_t idx0 = off + lane;
+          const uint32_t idx1 = off + 32u + lane;
+          uint32_t c0 = 0u, c1 = 0u;
+          bool ok0 = false, ok1 = false;
+          if (idx0 < rem) {
+            c0 = __ldg(cand_rec + 4u + head + idx0);
+            ok0 = (__ldg(stamps + c0) <= t_hi);
+          }
+          if (idx1 < rem) {
+            c1 = __ldg(cand_rec + 4u + head + idx1);
+            ok1 = (__ldg(stamps + c1) <= t_hi);
+          }
+          const uint32_t m0 = __ballot_sync(0xffffffffu, ok0);
+          const uint32_t r0 = __popc(m0 & lower);
+          if (ok0 && (found + r0) < need) {
+            w_sel[found + r0] = c0;
+            if (found + r0 + 1u == need) last_idx = idx0 + 1u;
+          }
+          found += __popc(m0);
+          if (found < need) {
+            const uint32_t m1 = __ballot_sync(0xffffffffu, ok1);
+            const uint32_t r1 = __popc(m1 & lower);
+            if (ok1 && (found + r1) < need) {
+              w_sel[found + r1] = c1;
+              if (found + r1 + 1u == need) last_idx = idx1 + 1u;
+            }
+            found += __popc(m1);
+          }
+          off += 64u;
+        }
+        if (found >= need) {
+          ok_fast = true;
+          const uint32_t next_head = head + __reduce_max_sync(0xffffffffu, last_idx);
+          for (uint32_t i = lane; i < need; i += 32u) {
+            const int32_t slot = static_cast<int32_t>(base + w_sel[i]);
+            params.slot_stamp[slot] = stamp;
+            const uint32_t dst_idx = i * params.num_pools + pool;
+            if (bstage_cap > 0u && dst_idx < bstage_cap) {
+              if (atomicCAS(params.victim_of + dst_idx, -2, slot) == -3) {
+                bstage_vic[dst_idx] = slot;
+              }
+            } else {
+              params.victim_of[dst_idx] = slot;
+            }
+          }
+          __syncwarp();
+          if (lane == 0u) {
+            cand_rec[1] = next_head;
+            cand_rec[0] = epoch + 1u;
+            __threadfence();
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(params.pool_flags + pool), "r"(epoch + 1u) : "memory");
+#ifdef FLASHINFER_FAR_EMU
+            if (params.cap_opt_profile_phases && atomicAdd(ctrl + 14, 1u) + 1u == params.num_pools) {
+              unsigned long long t2;
+              asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
+              reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[2] = t2;
+            }
+#endif
+          }
+        }
+      }
+    }
+    if (!ok_fast && lane == 0u) {
+      const uint32_t pos = atomicAdd(&s_fb[0], 1u);
+      s_fb[1u + pos] = pool;
+    }
+  }
+  __syncthreads();
+  const uint32_t n_fb = s_fb[0];
+  if (n_fb > 0u) {
+    uint32_t fb_local[16];
+    const uint32_t cap_fb = min(n_fb, 16u);
+    for (uint32_t k = 0u; k < cap_fb; ++k) fb_local[k] = s_fb[1u + k];
+    __syncthreads();
+    for (uint32_t k = 0u; k < cap_fb; ++k) {
+      run_host_batch_lru<KTraits>(params, smem, fb_local[k], epoch, unique, nullptr, 0xffffffffu, 0xffffffffu, false);
+      __syncthreads();
+#ifdef FLASHINFER_FAR_EMU
+      if (tid == 0u && params.cap_opt_profile_phases && atomicAdd(ctrl + 14, 1u) + 1u == params.num_pools) {
+        unsigned long long t2;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
+        reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[2] = t2;
+      }
+#endif
+    }
+  }
+}
+
+template <typename KTraits, typename Params>
 __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPersistKernel(
     const __grid_constant__ Params params) {
   extern __shared__ __align__(1024) uint8_t host_batch_smem[];
@@ -6444,7 +6763,7 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPersistKernel(
       if (tid < 32u) ctrl[tid] = 0u;
       uint32_t* rd = reinterpret_cast<uint32_t*>(params.partial_lse) + 512u;
       for (uint32_t r = tid; r < params.num_rows; r += KTraits::NUM_THREADS) rd[r] = 0u;
-      const uint32_t td_off = (params.num_pools * 8192u + 31u) & ~31u;
+      const uint32_t td_off = (params.num_pools * 16384u + 31u) & ~31u;
       if (static_cast<uint64_t>(td_off) + 2048ull <= static_cast<uint64_t>(params.partial_capacity) * 16384ull) {
         uint32_t* td = reinterpret_cast<uint32_t*>(params.partial_o) + td_off;
         for (uint32_t i = tid; i < 2048u; i += KTraits::NUM_THREADS) td[i] = 0u;
@@ -6456,140 +6775,161 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPersistKernel(
 
   const uint32_t movers_cfg = params.cap_warp_movers ? min(params.cap_warp_movers, gridDim.y) : gridDim.y;
   uint32_t meta_cfg = params.cap_meta_ctas;
-  if (!(params.cap_opt_wave0_w & 32u) && params.cap_meta_tail_rows == 0u &&
+  if (!params.cap_opt_exact_meta && !(params.cap_opt_wave0_w & 32u) && params.cap_meta_tail_rows == 0u &&
       meta_cfg > 0u && meta_cfg + movers_cfg < gridDim.y) {
     meta_cfg = gridDim.y - movers_cfg;
   }
-  const uint32_t n_meta = min(max(1u, meta_cfg), gridDim.y - 1u);
-  const uint32_t n_attn = gridDim.y - n_meta;
+  const bool all_cta_meta = (Params::k_pre_prep_mode == 2) && params.cap_opt_all_cta_meta;
+  const uint32_t n_meta = all_cta_meta ? gridDim.y : min(max(2u, meta_cfg), gridDim.y - 1u);
+  const uint32_t n_attn = gridDim.y > n_meta ? (gridDim.y - n_meta) : 0u;
   const uint32_t tail = min(params.cap_meta_tail_rows,
                             params.num_rows > n_attn ? (params.num_rows - n_attn) : 0u);
   const uint32_t split = params.num_rows - tail;
 
-  // Phase 1: Dynamic 1-row work-stealing across all 132 CTAs (zero straggler tail, zero idle CTAs)
-  prepare_rows_range_persist<KTraits>(params, stamp, smem, 0u, split, 0u);
+  if constexpr (Params::k_pre_prep_mode < 2) {
+    prepare_rows_range_persist<KTraits>(params, stamp, smem, 0u, split, 0u);
+  }
 
-  // Phase 2: Role Split (ZERO grid sync!)
-  // CTAs [0, n_meta) run tail prepare + scan + resolve + count_avail + full-384-thread LRU, then join Attention in mode4.
-  // CTAs [n_meta, gridDim.y) IMMEDIATELY enter Attention (+ Warp 8 remote movers on high blocks).
   if (blockIdx.y < n_meta) {
-    const uint32_t meta_id = blockIdx.y;
-    if (tail > 0u) {
-      prepare_rows_range_persist<KTraits>(params, stamp, smem, split + meta_id, params.num_rows, n_meta);
-    }
-    if (tid == 0u) {
-      while (host_batch_ld_acquire(ctrl + 1) < params.num_rows) __nanosleep(32);
-    }
-    __syncthreads();
-
-    if (meta_id == 0u) {
-      uint32_t* claims = host_batch_row_claims(params);
-      const uint32_t unique = host_batch_block_scan<KTraits::NUM_THREADS>(
-          params.num_rows, [&](uint32_t r) { return claims[r]; }, params.row_slot_base);
-      for (uint32_t r = tid; r < params.num_rows; r += KTraits::NUM_THREADS) claims[r] = 0u;
-      __syncthreads();
-      if (tid == 0u) {
-        params.row_slot_base[params.num_rows] = unique;
-        params.state[kHostBatchUnique] = unique;
-        const uint32_t f_rows = host_batch_fetch_rows<false>(params, unique);
-        ctrl[10] = f_rows;
+    {
+      const uint32_t meta_id = blockIdx.y;
+      if constexpr (Params::k_pre_prep_mode < 2) {
+        if (tail > 0u) {
+          prepare_rows_range_persist<KTraits>(params, stamp, smem, split + meta_id, params.num_rows, n_meta);
+        }
+        if (tid == 0u) {
+          while (host_batch_ld_acquire(ctrl + 1) < params.num_rows) __nanosleep(32);
+        }
+        __syncthreads();
+      }
+      if (meta_id == 0u) {
+        uint32_t* claims = host_batch_row_claims(params);
+        const uint32_t unique = host_batch_block_scan<KTraits::NUM_THREADS>(
+            params.num_rows, [&](uint32_t r) { return claims[r]; }, params.row_slot_base);
+        for (uint32_t r = tid; r < params.num_rows; r += KTraits::NUM_THREADS) claims[r] = 0u;
+        __syncthreads();
+        if (tid == 0u) {
+          params.row_slot_base[params.num_rows] = unique;
+          params.state[kHostBatchUnique] = unique;
+          const uint32_t f_rows = host_batch_fetch_rows<false>(params, unique);
+          ctrl[10] = f_rows;
 #ifdef FLASHINFER_FAR_EMU
-        const uint32_t cnt = min(unique, params.staging_capacity);
-        if (cnt > 0u && can_post_fifo(params, cnt, f_rows)) {
-          post_marked_fifo(params, f_rows, cnt, epoch);
-        }
-        if (unique == 0u && params.cap_opt_profile_phases) {
-          unsigned long long t2;
-          asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
-          reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[2] = t2;
-        }
-#endif
-        __threadfence();
-        if (unique == 0u) {
-          asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ctrl + 6), "r"(stamp) : "memory");
-        }
-        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ctrl + 2), "r"(stamp) : "memory");
-      }
-    } else {
-      if (tid == 0u) {
-        while (host_batch_ld_acquire(ctrl + 2) != stamp) __nanosleep(32);
-      }
-    }
-    __syncthreads();
-
-    const uint32_t unique = params.state[kHostBatchUnique];
-    if (unique > 0u) {
-      resolve_rows_persist<KTraits>(params, smem, ctrl);
-      count_available_slots_dyn<KTraits::NUM_THREADS>(
-          params, epoch, unique, tid, reinterpret_cast<uint32_t*>(smem), ctrl);
-      __syncthreads();
-      if (tid == 0u) {
-        __threadfence();
-        const uint32_t done = atomicAdd(ctrl + 5, 1u) + 1u;
-        if (done == n_meta) {
-          asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ctrl + 6), "r"(stamp) : "memory");
-        }
-        while (host_batch_ld_acquire(ctrl + 6) != stamp) __nanosleep(32);
-      }
-      __syncthreads();
-
-      const uint32_t lru_cfg = (meta_cfg > params.cap_meta_ctas && params.cap_lru_ctas == params.cap_meta_ctas)
-          ? meta_cfg : params.cap_lru_ctas;
-      const uint32_t n_meta_lru = min(n_meta, max(1u, lru_cfg));
-      if (meta_id < n_meta_lru) {
-        if (params.cap_opt_early_avail) {
-          const uint32_t cnt_ea = min(unique, params.staging_capacity);
-          const uint32_t npp_ea = ceil_div(cnt_ea, params.num_pools);
-          auto* counts_ea = reinterpret_cast<uint32_t*>(params.partial_lse);
-          if (counts_ea[params.num_pools] < npp_ea) {
-            for (uint32_t pool = meta_id; pool < params.num_pools; pool += n_meta_lru) {
-              if (counts_ea[pool] & 0x80000000u) {
-                const uint32_t pid = static_cast<uint32_t>(params.pool_id[pool]);
-                const uint32_t base = pid * params.pool_capacity;
-                uint32_t av = 0u;
-                for (uint32_t i = tid; i < params.pool_capacity; i += KTraits::NUM_THREADS)
-                  av += params.slot_stamp[base + i] != epoch + 1u;
-                for (int d = 16; d; d >>= 1) av += __shfl_down_sync(0xffffffffu, av, d);
-                uint32_t* sc = reinterpret_cast<uint32_t*>(smem);
-                if ((tid & 31u) == 0u) sc[tid / 32u] = av;
-                __syncthreads();
-                if (tid == 0u) {
-                  uint32_t s_av = 0u;
-                  for (uint32_t w = 0u; w < KTraits::NUM_THREADS / 32u; ++w) s_av += sc[w];
-                  counts_ea[pool] = s_av;
-                }
-                __syncthreads();
-              }
-            }
-            if (tid == 0u) {
-              __threadfence();
-              atomicAdd(ctrl + 4, 1u);
-              while (host_batch_ld_acquire(ctrl + 4) < n_meta_lru) __nanosleep(32);
-            }
-            __syncthreads();
+          const uint32_t cnt = min(unique, params.staging_capacity);
+          if (cnt > 0u && can_post_fifo(params, cnt, f_rows)) {
+            post_marked_fifo(params, f_rows, cnt, epoch);
           }
-        }
-
-        for (;;) {
-          if (tid == 0u) scratch[2] = atomicAdd(ctrl + 12, 1u);
-          __syncthreads();
-          const uint32_t idx = scratch[2];
-          if (idx >= params.num_pools) break;
-          const uint32_t pool = (!(params.cap_opt_wave0_w & 8u) && params.num_pools <= 256u)
-              ? (reinterpret_cast<const uint32_t*>(params.partial_lse) + 1600u)[idx]
-              : idx;
-          run_host_batch_lru<KTraits>(params, smem, pool, epoch, unique);
-          __syncthreads();
-        }
-#ifdef FLASHINFER_FAR_EMU
-        if (tid == 0u && params.cap_opt_profile_phases) {
-          if (atomicAdd(ctrl + 14, 1u) + 1u == n_meta_lru) {
+          if (unique == 0u && params.cap_opt_profile_phases) {
             unsigned long long t2;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
             reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[2] = t2;
           }
-        }
 #endif
+          __threadfence();
+          if (unique == 0u) {
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ctrl + 6), "r"(stamp) : "memory");
+          }
+          asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ctrl + 2), "r"(stamp) : "memory");
+        }
+      } else {
+        if (tid == 0u) {
+          while (host_batch_ld_acquire(ctrl + 2) != stamp) __nanosleep(32);
+        }
+      }
+      __syncthreads();
+
+      const uint32_t unique = params.state[kHostBatchUnique];
+      if (unique > 0u) {
+        resolve_rows_persist<KTraits>(params, smem, ctrl);
+        count_available_slots_dyn<KTraits::NUM_THREADS>(
+            params, epoch, unique, tid, reinterpret_cast<uint32_t*>(smem), ctrl);
+        __syncthreads();
+        if (tid == 0u) {
+          __threadfence();
+          const uint32_t done = atomicAdd(ctrl + 5, 1u) + 1u;
+          if (done == n_meta) {
+#ifdef FLASHINFER_FAR_EMU
+            if (params.cap_opt_profile_phases) {
+              unsigned long long t4;
+              asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t4));
+              reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[4] = t4;
+            }
+#endif
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ctrl + 6), "r"(stamp) : "memory");
+          }
+          while (host_batch_ld_acquire(ctrl + 6) != stamp) __nanosleep(32);
+        }
+        __syncthreads();
+
+        const uint32_t lru_cfg = all_cta_meta
+            ? params.cap_lru_ctas
+            : ((meta_cfg > params.cap_meta_ctas && params.cap_lru_ctas == params.cap_meta_ctas)
+                ? meta_cfg : params.cap_lru_ctas);
+        const uint32_t n_meta_lru = min(n_meta, max(1u, lru_cfg));
+        if (meta_id < n_meta_lru) {
+          if (params.cap_opt_early_avail) {
+            const uint32_t cnt_ea = min(unique, params.staging_capacity);
+            const uint32_t npp_ea = ceil_div(cnt_ea, params.num_pools);
+            auto* counts_ea = reinterpret_cast<uint32_t*>(params.partial_lse);
+            if (counts_ea[params.num_pools] < npp_ea) {
+              for (uint32_t pool = meta_id; pool < params.num_pools; pool += n_meta_lru) {
+                if (counts_ea[pool] & 0x80000000u) {
+                  const uint32_t pid = static_cast<uint32_t>(params.pool_id[pool]);
+                  const uint32_t base = pid * params.pool_capacity;
+                  uint32_t av = 0u;
+                  for (uint32_t i = tid; i < params.pool_capacity; i += KTraits::NUM_THREADS)
+                    av += params.slot_stamp[base + i] != epoch + 1u;
+                  for (int d = 16; d; d >>= 1) av += __shfl_down_sync(0xffffffffu, av, d);
+                  uint32_t* sc = reinterpret_cast<uint32_t*>(smem);
+                  if ((tid & 31u) == 0u) sc[tid / 32u] = av;
+                  __syncthreads();
+                  if (tid == 0u) {
+                    uint32_t s_av = 0u;
+                    for (uint32_t w = 0u; w < KTraits::NUM_THREADS / 32u; ++w) s_av += sc[w];
+                    counts_ea[pool] = s_av;
+                  }
+                  __syncthreads();
+                }
+              }
+              if (tid == 0u) {
+                __threadfence();
+                atomicAdd(ctrl + 4, 1u);
+                while (host_batch_ld_acquire(ctrl + 4) < n_meta_lru) __nanosleep(32);
+              }
+              __syncthreads();
+            }
+          }
+          const uint32_t cnt_wl = min(unique, params.staging_capacity);
+          const uint32_t npp_wl = ceil_div(cnt_wl, params.num_pools);
+          const bool is_stripe_wl = reinterpret_cast<const uint32_t*>(params.partial_lse)[params.num_pools] >= npp_wl;
+          const bool cand_ok_wl = Params::k_cache_only_static && params.cap_opt_fast_lru &&
+              (static_cast<uint64_t>(params.num_pools) * 16384u <= static_cast<uint64_t>(params.partial_capacity) * 16384u);
+          const bool force_sync_refill = (params.num_pools <= 256u) && (ctrl[17] > 0u);
+          if (is_stripe_wl && cand_ok_wl && epoch > 0u && !force_sync_refill &&
+              params.num_pools <= 256u && !params.cap_opt_zr) {
+            run_warp_fast_lru_phase<KTraits>(params, smem, ctrl, stamp, epoch, unique);
+          } else {
+            for (;;) {
+              if (tid == 0u) scratch[2] = atomicAdd(ctrl + 12, 1u);
+              __syncthreads();
+              const uint32_t idx = scratch[2];
+              if (idx >= params.num_pools) break;
+              const uint32_t pool = (!(params.cap_opt_wave0_w & 8u) && params.num_pools <= 256u)
+                  ? (reinterpret_cast<const uint32_t*>(params.partial_lse) + 1600u)[idx]
+                  : idx;
+              run_host_batch_lru<KTraits>(params, smem, pool, epoch, unique, nullptr, 0xffffffffu, 0xffffffffu, force_sync_refill);
+              __syncthreads();
+            }
+#ifdef FLASHINFER_FAR_EMU
+            if (tid == 0u && params.cap_opt_profile_phases) {
+              if (atomicAdd(ctrl + 14, 1u) + 1u == n_meta_lru) {
+                unsigned long long t2;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t2));
+                reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[2] = t2;
+              }
+            }
+#endif
+          }
+        }
       }
     }
   } else {
@@ -6601,6 +6941,13 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPersistKernel(
     }
 #endif
   }
+
+#ifdef FLASHINFER_FAR_EMU
+  if (all_cta_meta && params.cap_opt_profile_phases && blockIdx.y == 0u && tid == 0u) {
+    reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[1] =
+        reinterpret_cast<unsigned long long*>(fifo_window_state(params) + 10)[0];
+  }
+#endif
 
 #ifdef FLASHINFER_FAR_EMU
   if (tid == 0u) {
@@ -10211,6 +10558,9 @@ cudaError_t BatchMLAHostBatchAttention(Params params, uint32_t max_kv_len,
               if (const char* pp = std::getenv("H800_OPT_PROFILE_PHASES")) {
                 params.cap_opt_profile_phases = pp[0] != '0';
               }
+              if (const char* bp = std::getenv("H800_BOPT_PROF")) {
+                if (bp[0] != '0') params.cap_opt_profile_phases = true;
+              }
               if (const char* pd = std::getenv("H800_WARP_PCIE_DEFER_ATTN")) {
                 params.cap_warp_pcie_defer_attn = pd[0] != '0';
               }
@@ -10275,6 +10625,23 @@ cudaError_t BatchMLAHostBatchAttention(Params params, uint32_t max_kv_len,
             params.cap_opt_early_avail = (std::atoi(ea) != 0);
           if (const char* am = std::getenv("H800_OPT_ASYNC_META"))
             params.cap_opt_async_meta = (std::atoi(am) != 0);
+          if (const char* bam = std::getenv("H800_BOPT_ASYNC_META"))
+            params.cap_opt_async_meta = (std::atoi(bam) != 0);
+          if (const char* pm = std::getenv("H800_BOPT_PAR_META"))
+            params.cap_opt_async_meta = (std::atoi(pm) != 0);
+          if (const char* zr = std::getenv("H800_BOPT_ZR"))
+            params.cap_opt_zr = (std::atoi(zr) != 0);
+          if (const char* stg = std::getenv("H800_BOPT_STAGGER")) {
+            if (std::atoi(stg) != 0) params.cap_opt_wave0_w |= 64u;
+          }
+          if (const char* dmv = std::getenv("H800_BOPT_DYN_MV")) {
+            const uint32_t rpm = static_cast<uint32_t>(std::max(0, std::min(65535, std::atoi(dmv))));
+            params.cap_opt_wave0_w = (params.cap_opt_wave0_w & 0xffu) | (rpm << 8u);
+          }
+          if (const char* em = std::getenv("H800_EXACT_META"))
+            params.cap_opt_exact_meta = (std::atoi(em) != 0);
+          if (const char* acm = std::getenv("H800_ALL_CTA_META"))
+            params.cap_opt_all_cta_meta = (std::atoi(acm) != 0);
           {
             const uint32_t rem = params.num_rows % static_cast<uint32_t>(num_sms);
             uint32_t def_meta = rem ? min(32u, static_cast<uint32_t>(num_sms) - rem) : 16u;
@@ -10302,8 +10669,13 @@ cudaError_t BatchMLAHostBatchAttention(Params params, uint32_t max_kv_len,
                 if (params.cap_warp_movers == 0u || params.cap_warp_movers > max_mv)
                   params.cap_warp_movers = max_mv;
               }
+              int pre_prep_mode = 0;
+              if (const char* ppm = std::getenv("H800_PRE_PREP_MODE"))
+                pre_prep_mode = std::clamp(std::atoi(ppm), 0, 2);
               pipe = use_pp
-                  ? (void*)BatchMLAPersistKernel<PipeKTraits, PersistCacheOnlyParams<Params>>
+                  ? (pre_prep_mode == 2
+                      ? (void*)BatchMLAPersistKernel<PipeKTraits, PersistCacheOnlyParams<Params, 2>>
+                      : (void*)BatchMLAPersistKernel<PipeKTraits, PersistCacheOnlyParams<Params, 0>>)
                   : (params.cache_only && params.cap_warp_host == 4
                       ? (void*)BatchMLAHostBatchKernel<PipeKTraits, CacheOnlyWarpParams<Params>, false>
                       : (void*)BatchMLAHostBatchKernel<PipeKTraits, FlashPipeParams<Params, 2239u>, false>);
