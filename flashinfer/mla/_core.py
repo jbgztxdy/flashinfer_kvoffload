@@ -336,6 +336,7 @@ class BatchMLAPagedAttentionWrapper:
         # Rows of HBM staging for deduplicated Host pages; defaults to half the selected pages.
         self.host_staging_rows: Optional[int] = None
         self.host_cache_only = False
+        self._host_prepared = False
         # CTAs copying Host pages before they join attention; 8-12 performed alike on A100.
         self.host_fetch_ctas = 8
         # Smallest Host item of a split (small-batch) row: 64 suits PCIe; faster far tiers such
@@ -885,6 +886,148 @@ class BatchMLAPagedAttentionWrapper:
         stamps[slot] = 0
         resident[rel] = -1
 
+    def _ensure_host_batch_buffers(self, rows, num_heads, ckv_cache, host_page_start):
+        _, nnz, max_kv_len = self._host_batch_shape
+        stage = self.host_stage
+        staging_rows = (self.host_staging_rows or max(64, (nnz + 1) // 2)) if stage else 0
+        cache = self._host_cache
+        if self.host_cache_only and (cache is None or not stage):
+            raise ValueError("cache-only Host MLA requires a pooled cache")
+        if self.host_cache_only:
+            staging_rows = nnz  # Integer fetch descriptors only.
+        import os as _os; _bstg = int(_os.environ.get("H800_BOPT_BSTAGE_ROWS", "16384")) if _os.environ.get("H800_BOPT_BSTAGE") == "1" else 0
+        payload_rows = _bstg if self.host_cache_only else staging_rows
+        if cache is not None and cache["num_rows"] != rows:
+            raise ValueError("set_host_cache pools must cover exactly the planned rows")
+        num_pools = cache["num_pools"] if cache is not None else 0
+        pool_capacity = cache["capacity"] if cache is not None else 0
+        max_pools = cache["max_pools"] if cache is not None else 0
+        host_pages = ckv_cache.shape[0] - host_page_start
+        key = (
+            ckv_cache.dtype,
+            host_pages,
+            nnz,
+            rows,
+            num_heads,
+            staging_rows,
+            payload_rows,
+            host_page_start,
+            self.host_cache_only,
+            num_pools,
+            pool_capacity,
+            max_pools,
+            stage,
+        )
+        if self._host_batch_buffers is None or self._host_batch_buffers[0] != key:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Warm up batched Host MLA before CUDA Graph capture")
+            if self._host_prefetch_module is None:
+                self._host_prefetch_module = get_batch_mla_module(
+                    self._backend, *self._module_args, host_prefetch=True
+                )
+            # Bounds the split-row partial states; the launcher only splits small batches.
+            partials = 8 * get_device_sm_count(self.device)
+            int32 = dict(dtype=torch.int32, device=self.device)
+            self._host_batch_buffers = (
+                key,
+                # Staging rows; with the cache they live in the cache store instead (below).
+                torch.empty(
+                    (0 if self.host_cache_only else (1 if cache else max(1, staging_rows)), 576),
+                    dtype=ckv_cache.dtype,
+                    device=self.device,
+                ),
+                torch.zeros(max(1, key[1]), **int32),
+                torch.empty(max(1, nnz), **int32),
+                torch.empty(max(1, 2 * nnz), **int32),  # packed and per-row claims
+                torch.zeros(
+                    4 + 4 * rows + 1 + partials + (staging_rows + 15) // 16 + rows * (num_heads // 64) + partials
+                    + num_pools + rows + 32,  # control and packet counters
+                    **int32,
+                ),
+                torch.zeros((partials * 64, 512), dtype=ckv_cache.dtype, device=self.device),
+                torch.empty(partials * 64, dtype=torch.float32, device=self.device),
+                # victim_of | slot_pool | row_slot_base | pool_flags (see run_host_batch)
+                torch.zeros(
+                    max(1, 2 * (staging_rows if stage else nnz) + rows + 1 + num_pools) if cache else 1,
+                    **int32,
+                ),
+            )
+        kv = self._host_batch_buffers[1]
+        if cache is not None:
+            store = cache["store"]
+            layer_id = cache.get("layer_id")
+            if store is not None and (
+                store["host_pages"] != host_pages
+                or store["host_page_start"] != host_page_start
+                or store["kv"].dtype != ckv_cache.dtype
+                or store.get("cache_only", False) != self.host_cache_only
+                or store.get("layer_id") != layer_id
+            ):
+                store = None
+            slots = max_pools * pool_capacity
+            if store is None:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("Warm up the Host cache before CUDA Graph capture")
+                # resident (-1) | slot_page (-1) | slot_stamp (0), each with a trailing sink entry.
+                # One store per (layer, device, dtype, layout) for the whole process. The layer is
+                # part of the key because the slots hold that layer's KV: sharing them across
+                # layers would serve a page fetched for layer L as layer L+1's KV. The batch shape
+                # is not part of the key: rows change every step as requests finish, and one store
+                # per shape is what made MTP verify allocate ~0.75 GB per layer per shape.
+                _key = (layer_id, str(self.device), ckv_cache.dtype, host_pages,
+                        host_page_start, slots, self.host_cache_only)
+                store = None if self.host_cache_only else _SHARED_HOST_STORES.get(_key)
+                if store is None:
+                    persist = torch.full(
+                        (host_pages + 2 * slots + 3,), -1, dtype=torch.int32, device=self.device
+                    )
+                    persist[host_pages + slots + 2 :] = 0
+                    store = dict(
+                        layer_id=layer_id,
+                        host_pages=host_pages,
+                        host_page_start=host_page_start,
+                        slots=slots,
+                        persist=persist,
+                        cache_only=self.host_cache_only,
+                        kv=torch.empty(
+                            (max(1, slots + payload_rows), 576), dtype=ckv_cache.dtype,
+                            device=self.device
+                        ),
+                    )
+                    if not self.host_cache_only:
+                        _SHARED_HOST_STORES[_key] = store
+                cache["store"] = store
+            if store["kv"].shape[0] < slots + payload_rows:
+                # A larger batch later needs more staging: grow, keeping the cached rows first
+                # (and the LRU state in `persist`, which is sized by slots alone).
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("Warm up the Host cache at its largest batch before capture")
+                grown = torch.empty(
+                    (slots + payload_rows, 576), dtype=ckv_cache.dtype, device=self.device
+                )
+                grown[:slots].copy_(store["kv"][:slots])
+                store["kv"] = grown
+            # The kernel sizes its staging from the buffer, which may be larger after a bigger batch.
+            kv = store["kv"][: max(1, slots + payload_rows)]
+        return kv, cache, num_pools, max_pools, pool_capacity, stage, max_kv_len
+
+    def prepare_pooled_topk(self, kv_cache, host_page_start, transform):
+        """Run the paged Top-K producer for exactly one subsequent host-batch run.
+
+        The callback receives remap, resident, stamps, claims, state and slot count.
+        Each layer owns the cache and its epoch for the lifetime of this wrapper.
+        """
+        if not self.host_cache_only or self._host_prepared:
+            raise RuntimeError("expected an idle cache-only MLA wrapper")
+        rows, nnz, k = self._host_batch_shape
+        if k != 2048 or nnz != rows * k or kv_cache.dtype != torch.bfloat16:
+            raise ValueError("pooled Top-K requires BF16 KV and 2048 entries per row")
+        self._ensure_host_batch_buffers(rows, 64, kv_cache, host_page_start)
+        resident, _, stamps, store = self._host_cache_views()
+        buffers = self._host_batch_buffers
+        transform(buffers[3].view(rows, k), resident, stamps, buffers[2], buffers[5], store["slots"])
+        self._host_prepared = True
+
     def _run_host_batch(
         self,
         q_nope: torch.Tensor,
@@ -948,125 +1091,9 @@ class BatchMLAPagedAttentionWrapper:
             raise ValueError(
                 "Host overlap requires aligned CUDA tensors with unit feature stride"
             )
-        _, nnz, max_kv_len = self._host_batch_shape
-        stage = self.host_stage
-        staging_rows = (self.host_staging_rows or max(64, (nnz + 1) // 2)) if stage else 0
-        cache = self._host_cache
-        if self.host_cache_only and (cache is None or not stage):
-            raise ValueError("cache-only Host MLA requires a pooled cache")
-        if self.host_cache_only:
-            staging_rows = nnz  # Integer fetch descriptors only.
-        import os as _os; _bstg = int(_os.environ.get("H800_BOPT_BSTAGE_ROWS", "16384")) if _os.environ.get("H800_BOPT_BSTAGE") == "1" else 0
-        payload_rows = _bstg if self.host_cache_only else staging_rows
-        if cache is not None and cache["num_rows"] != rows:
-            raise ValueError("set_host_cache pools must cover exactly the planned rows")
-        num_pools = cache["num_pools"] if cache is not None else 0
-        pool_capacity = cache["capacity"] if cache is not None else 0
-        max_pools = cache["max_pools"] if cache is not None else 0
-        host_pages = ckv_cache.shape[0] - host_page_start
-        key = (
-            ckv_cache.dtype,
-            host_pages,
-            nnz,
-            rows,
-            num_heads,
-            staging_rows,
-            self.host_cache_only,
-            num_pools,
-            pool_capacity,
-            max_pools,
-            stage,
+        kv, cache, num_pools, max_pools, pool_capacity, stage, max_kv_len = (
+            self._ensure_host_batch_buffers(rows, num_heads, ckv_cache, host_page_start)
         )
-        if self._host_batch_buffers is None or self._host_batch_buffers[0] != key:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("Warm up batched Host MLA before CUDA Graph capture")
-            if self._host_prefetch_module is None:
-                self._host_prefetch_module = get_batch_mla_module(
-                    self._backend, *self._module_args, host_prefetch=True
-                )
-            # Bounds the split-row partial states; the launcher only splits small batches.
-            partials = 8 * get_device_sm_count(self.device)
-            int32 = dict(dtype=torch.int32, device=self.device)
-            self._host_batch_buffers = (
-                key,
-                # Staging rows; with the cache they live in the cache store instead (below).
-                torch.empty(
-                    (0 if self.host_cache_only else (1 if cache else max(1, staging_rows)), 576),
-                    dtype=ckv_cache.dtype,
-                    device=self.device,
-                ),
-                torch.zeros(max(1, key[1]), **int32),
-                torch.empty(max(1, nnz), **int32),
-                torch.empty(max(1, nnz), **int32),
-                torch.zeros(
-                    4 + 4 * rows + 1 + partials + (staging_rows + 15) // 16 + rows * (num_heads // 64) + partials
-                    + num_pools + rows,
-                    **int32,
-                ),
-                torch.empty((partials * 64, 512), dtype=q_nope.dtype, device=self.device),
-                torch.empty(partials * 64, dtype=torch.float32, device=self.device),
-                # victim_of | slot_pool | row_slot_base | pool_flags (see run_host_batch)
-                torch.zeros(
-                    max(1, 2 * (staging_rows if stage else nnz) + rows + 1 + num_pools) if cache else 1,
-                    **int32,
-                ),
-            )
-        kv = self._host_batch_buffers[1]
-        if cache is not None:
-            store = cache["store"]
-            layer_id = cache.get("layer_id")
-            if store is not None and (
-                store["host_pages"] != host_pages
-                or store["host_page_start"] != host_page_start
-                or store["kv"].dtype != ckv_cache.dtype
-                or store.get("cache_only", False) != self.host_cache_only
-                or store.get("layer_id") != layer_id
-            ):
-                store = None
-            slots = max_pools * pool_capacity
-            if store is None:
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("Warm up the Host cache before CUDA Graph capture")
-                # resident (-1) | slot_page (-1) | slot_stamp (0), each with a trailing sink entry.
-                # One store per (layer, device, dtype, layout) for the whole process. The layer is
-                # part of the key because the slots hold that layer's KV: sharing them across
-                # layers would serve a page fetched for layer L as layer L+1's KV. The batch shape
-                # is not part of the key: rows change every step as requests finish, and one store
-                # per shape is what made MTP verify allocate ~0.75 GB per layer per shape.
-                _key = (layer_id, str(self.device), ckv_cache.dtype, host_pages,
-                        host_page_start, slots, self.host_cache_only)
-                store = _SHARED_HOST_STORES.get(_key)
-                if store is None:
-                    persist = torch.full(
-                        (host_pages + 2 * slots + 3,), -1, dtype=torch.int32, device=self.device
-                    )
-                    persist[host_pages + slots + 2 :] = 0
-                    store = dict(
-                        layer_id=layer_id,
-                        host_pages=host_pages,
-                        host_page_start=host_page_start,
-                        slots=slots,
-                        persist=persist,
-                        cache_only=self.host_cache_only,
-                        kv=torch.empty(
-                            (max(1, slots + payload_rows), 576), dtype=ckv_cache.dtype,
-                            device=self.device
-                        ),
-                    )
-                    _SHARED_HOST_STORES[_key] = store
-                cache["store"] = store
-            if store["kv"].shape[0] < slots + payload_rows:
-                # A larger batch later needs more staging: grow, keeping the cached rows first
-                # (and the LRU state in `persist`, which is sized by slots alone).
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("Warm up the Host cache at its largest batch before capture")
-                grown = torch.empty(
-                    (slots + payload_rows, 576), dtype=ckv_cache.dtype, device=self.device
-                )
-                grown[:slots].copy_(store["kv"][:slots])
-                store["kv"] = grown
-            # The kernel sizes its staging from the buffer, which may be larger after a bigger batch.
-            kv = store["kv"][: max(1, slots + payload_rows)]
         if return_lse and lse is None:
             lse = torch.empty(q_nope.shape[:2], dtype=torch.float32, device=self.device)
         self._host_prefetch_module.run_host_batch(
@@ -1095,7 +1122,9 @@ class BatchMLAPagedAttentionWrapper:
             self.host_item_entries,
             self.host_split,
             stage,
+            self._host_prepared,
         )
+        self._host_prepared = False
         return (out, lse) if return_lse else out
 
 

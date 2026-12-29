@@ -195,7 +195,7 @@ void BatchMLAPagedAttentionRunHostBatch(
     TensorView unique_pages, TensorView state, TensorView partial_o, TensorView partial_lse,
     int64_t fetch_ctas, int64_t num_pools, int64_t max_pools, int64_t pool_capacity, TensorView cache_rows,
     TensorView cache_persist, TensorView cache_scratch, int64_t host_item_entries, bool host_split,
-    bool stage) {
+    bool stage, bool prepared) {
   // q_nope: [rows, num_heads, 512], q_pe: [rows, num_heads, 64], one query token per row
   // ckv_cache: [num_pages, 1, 512], kpe_cache: [num_pages, 1, 64]
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(q_nope);
@@ -270,6 +270,7 @@ void BatchMLAPagedAttentionRunHostBatch(
           ? (staging.size(0) - cache_slots)
           : 0;
   const bool cache_only = stage && cache_slots > 0 && (staging.size(0) == cache_slots || bstage_rows > 0);
+  TVM_FFI_ICHECK(!prepared || (cache_only && max_kv_len == 2048));
   // Fetch IDs index integer descriptors independently of the KV payload.
   const int64_t capacity = cache_only ? kv_indices.size(0) : (stage ? staging.size(0) - cache_slots : 0);
   TVM_FFI_ICHECK(!cache_only || (num_pools == max_pools && ckv_cache.size(0) <= mla::kHostBatchOwnerBit &&
@@ -376,7 +377,7 @@ void BatchMLAPagedAttentionRunHostBatch(
 
   FAR_EMU_CONFIGURE(stream);
   cudaError_t status = mla::BatchMLAHostBatchAttention<HEAD_DIM_CKV, HEAD_DIM_KPE>(
-      params, max_kv_len, partial_lse.size(0) / 64, stream);
+      params, max_kv_len, partial_lse.size(0) / 64, stream, prepared);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "Failed to run batched Host MLA, error: " << cudaGetErrorString(status);
 }

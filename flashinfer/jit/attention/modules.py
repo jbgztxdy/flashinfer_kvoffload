@@ -111,7 +111,7 @@ def get_batch_mla_uri(
             f"profiler_{use_profiler}"
         )
         + ("_sm90" if backend == "fa3" else "")
-        + ("_host_overlap_v2" if host_prefetch else "")
+        + ("_host_overlap_v3" if host_prefetch else "")
     )
 
 
@@ -201,6 +201,9 @@ def gen_batch_mla_module(
         raise ValueError(f"Unsupported backend: {backend}")
 
     extra_cuda_cflags = []
+    flashmla = os.environ.get("FLASHINFER_FLASHMLA_CSRC")
+    if backend == "fa2" and flashmla:
+        extra_cuda_cflags += [f"-I{flashmla}", f"-I{flashmla}/kerutils/include"]
     if backend == "fa3":
         extra_cuda_cflags += sm90a_nvcc_flags
     if use_profiler:

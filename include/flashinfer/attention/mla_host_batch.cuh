@@ -546,7 +546,7 @@ __device__ __forceinline__ bool can_post_fifo(const Params& params, uint32_t cou
   if (cap_prefix_enabled(params)) return true;
   const uint32_t packets = ceil_div(count, rows);
   if (params.num_rows == 128 && packets <= 256) return true;
-  if (params.pool_capacity != 16384 && !(Params::flashpipe_attention && Params::opt_mask != 0 && params.pool_capacity == 8192)) return false;
+  if (params.pool_capacity != 16384 && !(Params::flashpipe_attention && Params::opt_mask != 0 && (params.pool_capacity == 8192 || params.pool_capacity == 4096))) return false;
   constexpr uint32_t bytes_per_row = 576 * sizeof(typename Params::DTypeKV);
   const uint64_t packet_ns = (uint64_t(rows) * bytes_per_row * config.ps_per_byte + 999) / 1000;
   const uint32_t window = params.fetch_ctas * cap_descriptors_per_cta(params.fetch_ctas);
@@ -10270,7 +10270,8 @@ struct H800WideFetchTraits : Base {
 // partial_capacity bounds the item states of the tail rows, in 64-head tiles.
 template <uint32_t HEAD_DIM_CKV, uint32_t HEAD_DIM_KPE, typename Params>
 cudaError_t BatchMLAHostBatchAttention(Params params, uint32_t max_kv_len,
-                                       uint32_t partial_capacity, cudaStream_t stream) {
+                                       uint32_t partial_capacity, cudaStream_t stream,
+                                       bool prepared = false) {
   using DTypeQ = typename Params::DTypeQ;
   using DTypeKV = typename Params::DTypeKV;
   using DTypeO = typename Params::DTypeO;
@@ -10470,7 +10471,7 @@ cudaError_t BatchMLAHostBatchAttention(Params params, uint32_t max_kv_len,
                                   static_cast<uint64_t>(params.num_rows) * max_kv_len;
       const char* cap_lru_env = std::getenv("H800_CAP_LRU_CTAS");
       const bool allow_8192 = std::getenv("H800_OPT_ALLOW_8192") && std::getenv("H800_OPT_ALLOW_8192")[0] == '1';
-      const bool pipe_cap_ok = (params.pool_capacity == 16384) || (allow_8192 && params.pool_capacity == 8192);
+      const bool pipe_cap_ok = (params.pool_capacity == 16384) || (allow_8192 && (params.pool_capacity == 8192 || params.pool_capacity == 4096));
       if (hopper_opt && pipe_cap_ok && cap_lru_env) {
         const auto requested = std::max(0, std::atoi(cap_lru_env));
         params.cap_lru_ctas = std::min(
@@ -10660,10 +10661,13 @@ cudaError_t BatchMLAHostBatchAttention(Params params, uint32_t max_kv_len,
             case 1215u: pipe = (void*)BatchMLAHostBatchKernel<PipeKTraits, FlashPipeParams<Params, 1215u>, false>; break;
             case 2239u: {
               const bool use_pp = params.cache_only && params.cap_opt_persist_prep && params.stage &&
-                                  params.pool_capacity > 0 && params.num_rows >= static_cast<uint32_t>(num_sms) &&
+                                  params.pool_capacity > 0 &&
+                                  (params.num_rows >= static_cast<uint32_t>(num_sms) ||
+                                   (prepared && (params.num_rows == 64u || params.num_rows == 128u))) &&
                                   params.num_pools <= static_cast<uint32_t>(num_sms) &&
                                   params.cap_lru_ctas > 0 && params.cap_warp_host == 4 &&
                                   (params.num_pools + 32u <= 256u);
+              if (prepared && !use_pp) return cudaErrorNotSupported;
               if (use_pp) {
                 const uint32_t max_mv = static_cast<uint32_t>(num_sms) - params.cap_meta_ctas;
                 if (params.cap_warp_movers == 0u || params.cap_warp_movers > max_mv)
@@ -10673,7 +10677,7 @@ cudaError_t BatchMLAHostBatchAttention(Params params, uint32_t max_kv_len,
               if (const char* ppm = std::getenv("H800_PRE_PREP_MODE"))
                 pre_prep_mode = std::clamp(std::atoi(ppm), 0, 2);
               pipe = use_pp
-                  ? (pre_prep_mode == 2
+                  ? (prepared || pre_prep_mode == 2
                       ? (void*)BatchMLAPersistKernel<PipeKTraits, PersistCacheOnlyParams<Params, 2>>
                       : (void*)BatchMLAPersistKernel<PipeKTraits, PersistCacheOnlyParams<Params, 0>>)
                   : (params.cache_only && params.cap_warp_host == 4

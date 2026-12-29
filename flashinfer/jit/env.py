@@ -152,3 +152,11 @@ CUTLASS_INCLUDE_DIRS: list[pathlib.Path] = [
     _package_root / "data" / "cutlass" / "tools" / "util" / "include",
 ]
 SPDLOG_INCLUDE_DIR: pathlib.Path = _package_root / "data" / "spdlog" / "include"
+
+# An uninstalled checkout can use the headers supplied by a matching wheel.
+if not FLASHINFER_CSRC_DIR.is_dir() and (_package_root.parent / "csrc").is_dir():
+    FLASHINFER_INCLUDE_DIR = _package_root.parent / "include"
+    FLASHINFER_CSRC_DIR = _package_root.parent / "csrc"
+    _deps = pathlib.Path(os.environ.get("FLASHINFER_DEPS_DIR", _package_root.parent / "3rdparty"))
+    CUTLASS_INCLUDE_DIRS = [_deps / "cutlass/include", _deps / "cutlass/tools/util/include"]
+    SPDLOG_INCLUDE_DIR = _deps / "spdlog/include"
